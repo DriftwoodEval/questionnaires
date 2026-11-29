@@ -128,11 +128,17 @@ def mark_gmail_message_read(message_id: str) -> None:
 PEARSON_VERIFICATION_QUERY = (
     'to:ratingscales@driftwoodeval.com subject:"Pearson Verification Code Requested"'
 )
+MHS_VERIFICATION_QUERY = 'from:customerservice@mhs.com subject:"is your code"'
 
 
-def _parse_pearson_code(message: dict) -> str | None:
+def _parse_verification_code(message: dict, label_pattern: str) -> str | None:
+    """Pull the numeric code from an email.
+
+    Prefers the number after label_pattern (e.g. "verification code is"), then
+    falls back to the first standalone 6-digit number.
+    """
     text = message["body_text"] or message["snippet"] or ""
-    match = re.search(r"verification code is:?\s*(\d+)", text, re.IGNORECASE)
+    match = re.search(rf"{label_pattern}:?\s*(\d+)", text, re.IGNORECASE)
     if not match:
         match = re.search(r"\b\d{6}\b", text)
     if not match:
@@ -140,22 +146,21 @@ def _parse_pearson_code(message: dict) -> str | None:
     return match.group(1) if match.re.groups else match.group(0)
 
 
-def get_pearson_verification_code(
-    after_epoch: int | None = None,
-    max_wait: int = 90,
-    poll_interval: int = 5,
+def _get_verification_code(
+    service: str,
+    query: str,
+    label_pattern: str,
+    *,
+    after_epoch: int | None,
+    max_wait: int,
+    poll_interval: int,
 ) -> str | None:
-    """Fetch the Pearson (QGlobal) 2FA verification code from Gmail.
+    """Find the newest message matching query, mark it read, and return its code.
 
-    Mirrors the logic in ../winnonah: find the message sent to
-    ratingscales@driftwoodeval.com with the "Pearson Verification Code
-    Requested" subject, mark it read, and pull the numeric code out of the body.
-
-    Pearson emails the code a few seconds after the login form asks for it, so
-    when after_epoch is given this polls (up to max_wait seconds) for a message
-    newer than that timestamp instead of returning a stale code.
+    The code arrives a few seconds after the login form asks for it, so when
+    after_epoch is given this polls (up to max_wait seconds) for a message newer
+    than that timestamp instead of returning a stale code.
     """
-    query = PEARSON_VERIFICATION_QUERY
     if after_epoch is not None:
         query = f"{query} after:{after_epoch}"
 
@@ -165,16 +170,51 @@ def get_pearson_verification_code(
         if messages:
             message = get_gmail_message(messages[0]["id"])
             mark_gmail_message_read(message["id"])
-            code = _parse_pearson_code(message)
+            code = _parse_verification_code(message, label_pattern)
             if code:
-                logger.info(f"Pearson verification code: {code}")
+                logger.info(f"{service} verification code: {code}")
                 return code
-            logger.error("Could not parse verification code from Pearson email.")
+            logger.error(f"Could not parse verification code from {service} email.")
             return None
         if after_epoch is None or time.monotonic() >= deadline:
-            logger.error("No Pearson verification code email found.")
+            logger.error(f"No {service} verification code email found.")
             return None
         time.sleep(poll_interval)
+
+
+def get_pearson_verification_code(
+    after_epoch: int | None = None,
+    max_wait: int = 90,
+    poll_interval: int = 5,
+) -> str | None:
+    """Fetch the Pearson (QGlobal) 2FA verification code from Gmail.
+
+    Mirrors the logic in ../winnonah.
+    """
+    return _get_verification_code(
+        "Pearson",
+        PEARSON_VERIFICATION_QUERY,
+        "verification code is",
+        after_epoch=after_epoch,
+        max_wait=max_wait,
+        poll_interval=poll_interval,
+    )
+
+
+def get_mhs_verification_code(
+    after_epoch: int | None = None,
+    max_wait: int = 90,
+    poll_interval: int = 5,
+) -> str | None:
+    """Fetch the MHS 2FA verification code from Gmail."""
+    return _get_verification_code(
+        "MHS",
+        MHS_VERIFICATION_QUERY,
+        "verification code",
+        after_epoch=after_epoch,
+        max_wait=max_wait,
+        poll_interval=poll_interval,
+    )
 
 
 def build_admin_email(email_info: AdminEmailInfo) -> tuple[str, str]:
