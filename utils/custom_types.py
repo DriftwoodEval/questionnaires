@@ -120,7 +120,7 @@ class PieceworkConfig(BaseModel):
             initials: The initials to look up (case-insensitive)
 
         Returns:
-            Full name if found, otherwise returns the original initials
+            Full name if found, otherwise an empty string
         """
         initials_lower = initials.lower()
         for k, v in self.name_map.items():

@@ -1,6 +1,14 @@
+import time
+
 import pytest
 
-from utils.selenium import click_element, find_element, initialize_selenium
+from utils.selenium import (
+    IMPLICIT_WAIT_SECONDS,
+    click_element,
+    find_element,
+    find_element_exists,
+    initialize_selenium,
+)
 
 SMOKE_PAGE = (
     "data:text/html,"
@@ -33,5 +41,17 @@ class TestSeleniumSmoke:
             click_element(driver, "id", "go")
             result = find_element(driver, "id", "result")
             assert result.text == "clicked"
+        finally:
+            driver.quit()
+
+    def test_missing_element_honors_explicit_timeout(self):
+        driver = initialize_selenium()
+        try:
+            driver.get(SMOKE_PAGE)
+            start = time.monotonic()
+            assert not find_element_exists(driver, "id", "nope", timeout=1)
+            # Would take ~5.5s if the implicit wait stacked on each poll.
+            assert time.monotonic() - start < 3
+            assert driver.timeouts.implicit_wait == IMPLICIT_WAIT_SECONDS
         finally:
             driver.quit()

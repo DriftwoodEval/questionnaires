@@ -13,6 +13,7 @@ from typing import Literal
 import loguru
 import requests
 import yaml
+from driftwood_common.timezone import now_business
 from loguru import logger
 
 from utils.custom_types import (
@@ -285,8 +286,7 @@ def check_distance(x: date) -> int:
         x (date): The date to calculate the distance from.
 
     Returns:
-        int: The number of days between x and today.
+        int: The number of days between x and today, in the practice's timezone.
     """
-    today = date.today()
-    delta = today - x
+    delta = now_business().date() - x
     return delta.days

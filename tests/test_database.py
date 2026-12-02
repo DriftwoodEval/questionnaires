@@ -7,8 +7,10 @@ import pytest
 from utils.custom_types import ClientWithQuestionnaires, Config, FailedClientFromDB
 from utils.database import (
     get_most_recent_failure,
+    get_self_report_writers,
     update_failure_in_db,
     update_questionnaires_in_db,
+    update_tracking_writers,
 )
 
 
@@ -222,10 +224,27 @@ class TestUpdateFailureInDb:
         conn.commit.assert_called_once()
 
 
+def stored_questionnaire(
+    row_id: int,
+    questionnaire_type: str = "CAT-Q",
+    status: str = "PENDING",
+    reminded: int = 0,
+    last_reminded: date | None = None,
+) -> dict:
+    return {
+        "id": row_id,
+        "questionnaireType": questionnaire_type,
+        "sent": date(2024, 1, 1),
+        "status": status,
+        "reminded": reminded,
+        "lastReminded": last_reminded,
+    }
+
+
 class TestUpdateQuestionnairesInDb:
-    def _connection(self, previous_rows: list[dict | None]):
+    def _connection(self, stored_rows: list[dict]):
         cursor = MagicMock()
-        cursor.fetchone.side_effect = previous_rows
+        cursor.fetchall.return_value = stored_rows
         conn = MagicMock()
         conn.cursor.return_value.__enter__.return_value = cursor
         conn.cursor.return_value.__exit__.return_value = False
@@ -233,10 +252,8 @@ class TestUpdateQuestionnairesInDb:
         conn.__exit__.return_value = False
         return conn, cursor
 
-    def test_no_audit_log_when_nothing_changed(self, monkeypatch):
-        conn, _cursor = self._connection(
-            previous_rows=[{"status": "PENDING", "reminded": 0, "lastReminded": None}]
-        )
+    def test_unchanged_rows_only_get_updated_at_bumped(self, monkeypatch):
+        conn, cursor = self._connection(stored_rows=[stored_questionnaire(7)])
         audit_calls = []
         monkeypatch.setattr("utils.database.get_db", lambda _config: conn)
         monkeypatch.setattr(
@@ -247,20 +264,27 @@ class TestUpdateQuestionnairesInDb:
         client = make_client_with_questionnaires([make_questionnaire()])
         update_questionnaires_in_db(cast("Config", None), [client])
 
+        # One SELECT, then one updatedAt-only UPDATE: no full row rewrite.
+        assert cursor.execute.call_count == 2
+        sql, params = cursor.execute.call_args[0]
+        assert "SET updatedAt = NOW() WHERE id IN" in sql
+        assert params == [7]
         assert audit_calls == []
         conn.commit.assert_called_once()
 
     def test_audit_log_only_includes_the_changed_questionnaire_and_fields(
         self, monkeypatch
     ):
-        conn, _cursor = self._connection(
-            previous_rows=[
-                {"status": "PENDING", "reminded": 0, "lastReminded": None},
-                {
-                    "status": "COMPLETED",
-                    "reminded": 2,
-                    "lastReminded": date(2024, 1, 5),
-                },
+        conn, cursor = self._connection(
+            stored_rows=[
+                stored_questionnaire(1, "CAT-Q"),
+                stored_questionnaire(
+                    2,
+                    "ASRS",
+                    status="COMPLETED",
+                    reminded=2,
+                    last_reminded=date(2024, 1, 5),
+                ),
             ]
         )
         audit_calls = []
@@ -285,6 +309,12 @@ class TestUpdateQuestionnairesInDb:
         )
         update_questionnaires_in_db(cast("Config", None), [client])
 
+        full_updates = [
+            call.args[1]
+            for call in cursor.execute.call_args_list
+            if "SET status=%s" in call.args[0]
+        ]
+        assert full_updates == [("COMPLETED", 0, None, 1)]
         assert len(audit_calls) == 1
         args, kwargs = audit_calls[0]
         assert args[1] == "internal.questionnaire.bulkUpdate"
@@ -295,3 +325,80 @@ class TestUpdateQuestionnairesInDb:
         assert "reminded" not in questionnaires[0]
         assert "lastReminded" not in questionnaires[0]
         conn.commit.assert_called_once()
+
+
+class TestGetSelfReportWriters:
+    def test_latest_appointment_per_client_wins(self, monkeypatch):
+        cursor = MagicMock()
+        # Rows come back oldest first, as the query orders them.
+        cursor.fetchall.return_value = [
+            {"clientId": 1, "providerName": "Dr. Old"},
+            {"clientId": 2, "providerName": "Dr. B"},
+            {"clientId": 1, "providerName": "Dr. New"},
+        ]
+        conn = MagicMock()
+        conn.cursor.return_value.__enter__.return_value = cursor
+        conn.cursor.return_value.__exit__.return_value = False
+        conn.__enter__.return_value = conn
+        conn.__exit__.return_value = False
+        monkeypatch.setattr("utils.database.get_db", lambda _config: conn)
+
+        result = get_self_report_writers(cast("Config", None), [1, 2, 3])
+
+        assert result == {1: "Dr. New", 2: "Dr. B"}
+        sql, params = cursor.execute.call_args[0]
+        assert "ORDER BY a.startTime ASC" in sql
+        assert params == (1, 2, 3, "%96136%")
+
+    def test_no_clients_skips_the_query(self, monkeypatch):
+        get_db = MagicMock()
+        monkeypatch.setattr("utils.database.get_db", get_db)
+        assert get_self_report_writers(cast("Config", None), []) == {}
+        get_db.assert_not_called()
+
+
+class TestUpdateTrackingWriters:
+    def test_sets_each_writer_in_one_transaction(self, monkeypatch):
+        cursor = MagicMock()
+        # The second client has no tracking row, so its UPDATE matches nothing.
+        rowcounts = iter([1, 0])
+        cursor.execute.side_effect = lambda *_args: setattr(
+            cursor, "rowcount", next(rowcounts)
+        )
+        conn = MagicMock()
+        conn.cursor.return_value.__enter__.return_value = cursor
+        conn.cursor.return_value.__exit__.return_value = False
+        conn.__enter__.return_value = conn
+        conn.__exit__.return_value = False
+        audits = []
+        logger = MagicMock()
+        monkeypatch.setattr("utils.database.get_db", lambda _config: conn)
+        monkeypatch.setattr("utils.database.logger", logger)
+        monkeypatch.setattr(
+            "utils.database.record_audit_log",
+            lambda _conn, action, client_id, detail: audits.append(
+                (action, client_id, detail)
+            ),
+        )
+
+        update_tracking_writers(
+            cast("Config", None), {1: "a@example.com", 2: "b@example.com"}
+        )
+
+        assert [c.args[1] for c in cursor.execute.call_args_list] == [
+            ("a@example.com", 1),
+            ("b@example.com", 2),
+        ]
+        assert audits == [
+            ("internal.piecework.setWriter", 1, {"writerEmail": "a@example.com"}),
+            ("internal.piecework.setWriter", 2, {"writerEmail": "b@example.com"}),
+        ]
+        conn.commit.assert_called_once()
+        logger.warning.assert_called_once()
+        assert "clientId 2" in logger.warning.call_args.args[0]
+
+    def test_no_writers_skips_the_db(self, monkeypatch):
+        get_db = MagicMock()
+        monkeypatch.setattr("utils.database.get_db", get_db)
+        update_tracking_writers(cast("Config", None), {})
+        get_db.assert_not_called()

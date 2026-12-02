@@ -405,7 +405,7 @@ def get_punch_list(config: Config):
                 lambda client_id: re.sub(r"^C?0*", "", client_id)
             )
 
-            # Rebuild the "Human Friendly ID" — this is how TherapyAppointment displays
+            # Rebuild the "Human Friendly ID"; this is how TherapyAppointment displays
             # client IDs, and other platforms (qglobal, mhs, wps) are searched using it.
             df["Human Friendly ID"] = df["Client ID"].apply(
                 lambda client_id: f"C{client_id.zfill(9)}"
@@ -428,68 +428,6 @@ def col_index_to_a1(col_index):
         col_index = (col_index // 26) - 1
 
     return column_letter
-
-
-def update_punch_list(
-    config: Config, id_for_search: str, update_header: str, new_value: str
-):
-    """Updates the Punch List sheet with the given value.
-
-    Args:
-        config: The application configuration.
-        id_for_search: The ID to search for in the Punch List.
-        update_header: The header of the column to update.
-        new_value: The new value to write to the cell.
-
-    Raises:
-        Exception: If anything goes wrong.
-    """
-    creds = google_authenticate()
-
-    try:
-        service = build("sheets", "v4", credentials=creds)
-        sheet = service.spreadsheets()
-        result = (
-            sheet.values()
-            .get(
-                spreadsheetId=config.punch_list_id,
-                range=config.punch_list_range,
-            )
-            .execute()
-        )
-        values = result.get("values", [])
-
-        row_number = None
-        for i, row in enumerate(values):
-            if row and row[1] == id_for_search:
-                row_number = i + 1  # Spreadsheets are 1-indexed
-                break
-
-        update_column = None
-        for i, header in enumerate(values[0]):
-            if header == update_header:
-                update_column = col_index_to_a1(i)
-                break
-
-        if row_number is not None and update_column is not None:
-            sheet_name = config.punch_list_range.split("!")[0]
-            update_range = f"{sheet_name}!{update_column}{row_number}"
-            body = {"values": [[new_value]]}
-            result = (
-                sheet.values()
-                .update(
-                    spreadsheetId=config.punch_list_id,
-                    range=update_range,
-                    valueInputOption="USER_ENTERED",
-                    body=body,
-                )
-                .execute()
-            )
-            logger.success(f"Updated {update_column} for {id_for_search} in Punch List")
-        else:
-            logger.error(f"{id_for_search} not found in Punch List")
-    except Exception:
-        logger.exception("Failed to update Punch List")
 
 
 def _cell_text(
@@ -612,10 +550,15 @@ def add_to_failure_sheet(
         logger.exception("Failed to add to failure sheet")
 
 
+def drive_query_string(value: str) -> str:
+    """Escapes a value for a single-quoted string in a Drive files.list query."""
+    return value.replace("\\", "\\\\").replace("'", "\\'")
+
+
 def find_or_create_drive_folder(service, parent_folder_id: str, folder_name: str):
     """Finds an existing folder or creates a new one inside the parent folder and returns its ID and webViewLink."""
     try:
-        query = f"name='{folder_name}' and '{parent_folder_id}' in parents and mimeType='application/vnd.google-apps.folder' and trashed=false"
+        query = f"name='{drive_query_string(folder_name)}' and '{parent_folder_id}' in parents and mimeType='application/vnd.google-apps.folder' and trashed=false"
         response = (
             service.files()
             .list(q=query, spaces="drive", fields="files(id, webViewLink)")

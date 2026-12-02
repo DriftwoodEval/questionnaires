@@ -1,9 +1,10 @@
 import re
 from collections.abc import Sequence
-from datetime import date, datetime, timedelta
+from datetime import datetime, timedelta
 
 from dateutil.relativedelta import relativedelta
 from driftwood_common.quo import fill_placeholders
+from driftwood_common.timezone import now_business
 from loguru import logger
 
 from utils.custom_types import (
@@ -12,6 +13,7 @@ from utils.custom_types import (
     Config,
     Questionnaire,
 )
+from utils.questionnaires import PENDING_STATUSES
 
 # Matches the "possible private pay" criteria used by winnonah's client
 # dashboard (getPossiblePrivatePay in src/server/api/routers/client.ts):
@@ -82,7 +84,7 @@ def build_referral_message(
         "would like to proceed."
     )
 
-    age_in_years = relativedelta(date.today(), client.dob).years
+    age_in_years = relativedelta(now_business().date(), client.dob).years
     if age_in_years < 3:
         message += " Are you working with anyone from Babynet or Early Intervention?"
 
@@ -221,7 +223,7 @@ def render_reminder_message(
             q
             for c in everyone
             for q in c.questionnaires
-            if q["status"] in ["PENDING", "POSTDA_PENDING", "POSTEVAL_PENDING"]
+            if q["status"] in PENDING_STATUSES
         ]
     )
     completed_count = len(
@@ -261,7 +263,7 @@ def render_reminder_message(
 
     escalation_days = settings["escalationSilenceDays"]
     deadline_date = (
-        datetime.now() - timedelta(days=days_ago) + timedelta(days=escalation_days)
+        now_business() - timedelta(days=days_ago) + timedelta(days=escalation_days)
     ).strftime("%m/%d")
 
     substitutions = {

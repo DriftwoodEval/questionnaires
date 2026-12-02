@@ -62,6 +62,14 @@ def login_wps(driver: WebDriver, services: Services) -> None:
     actions.perform()
 
 
+def _dismiss_tour(driver: WebDriver) -> None:
+    """Click "Maybe Later" on the onboarding tour if it popped up."""
+    maybe_later_xpath = "//button[h4[contains(text(), 'Maybe Later')]]"
+    if find_element_exists(driver, By.XPATH, maybe_later_xpath, timeout=2):
+        logger.info("Found 'Maybe Later' tour button, clicking it.")
+        click_element(driver, By.XPATH, maybe_later_xpath)
+
+
 def check_and_login_wps(
     driver: WebDriver,
     services: Services,
@@ -86,10 +94,7 @@ def check_and_login_wps(
     try:
         logger.debug("Checking if logged in to WPS")
         driver.get(wps_url)
-        maybe_later_xpath = "//button[h4[contains(text(), 'Maybe Later')]]"
-        if find_element_exists(driver, By.XPATH, maybe_later_xpath, timeout=2):
-            logger.info("Found 'Maybe Later' tour button, clicking it.")
-            click_element(driver, By.XPATH, maybe_later_xpath)
+        _dismiss_tour(driver)
         find_element(
             driver,
             By.CSS_SELECTOR,
@@ -108,11 +113,7 @@ def find_and_select_client_wps(
     """Search for a client by name in the WPS client list and open their profile."""
     logger.debug("Navigating to client list")
     driver.get("https://hub.wpspublish.com/clients")
-
-    maybe_later_xpath = "//button[h4[contains(text(), 'Maybe Later')]]"
-    if find_element_exists(driver, By.XPATH, maybe_later_xpath, timeout=2):
-        logger.info("Found 'Maybe Later' tour button, clicking it.")
-        click_element(driver, By.XPATH, maybe_later_xpath)
+    _dismiss_tour(driver)
 
     click_element(driver, By.CSS_SELECTOR, '[data-testid="clients-search-button"]')
     search = find_element(driver, By.CSS_SELECTOR, '[name="clients-search-input"]')

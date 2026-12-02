@@ -1,5 +1,6 @@
 import hashlib
 import json
+from collections import defaultdict
 from collections.abc import Collection
 from datetime import date, datetime
 from typing import Literal, cast
@@ -107,92 +108,71 @@ def get_previous_clients(
     logger.info(
         f"Loading previous clients from DB{' and failed clients' if failed else ''}"
     )
-    failed_prev_clients = {}
-    if failed:
-        failed_prev_clients = get_failures_from_db(config)
-
-    # Load clients from the database
     db_connection = get_db(config)
     with db_connection, db_connection.cursor() as cursor:
-        sql = "SELECT * FROM emr_client WHERE status IS NOT FALSE"
-        cursor.execute(sql)
+        cursor.execute("SELECT * FROM emr_client WHERE status IS NOT FALSE")
         clients = cursor.fetchall()
 
-        sql = "SELECT * FROM emr_questionnaire"
-        cursor.execute(sql)
-        questionnaires = cursor.fetchall()
-        for client in clients:
-            client["questionnaires"] = [
-                questionnaire
-                for questionnaire in questionnaires
-                if questionnaire["clientId"] == client["id"]
-            ]
+        cursor.execute(
+            """
+            SELECT q.* FROM emr_questionnaire q
+            JOIN emr_client c ON c.id = q.clientId
+            WHERE c.status IS NOT FALSE
+            """
+        )
+        questionnaires_by_client: dict[int, list[dict]] = defaultdict(list)
+        for questionnaire in cursor.fetchall():
+            questionnaires_by_client[questionnaire["clientId"]].append(questionnaire)
+
+        failed_prev_clients = get_failures_from_db(cursor, clients) if failed else {}
 
     # Create a dictionary of clients with their IDs as keys
     prev_clients = {}
-    if clients:
-        for client_data in clients:
-            try:
-                pydantic_client = ClientFromDB(**client_data)
-                if pydantic_client.fullName.lower() in TEST_NAMES_LOWER:
-                    logger.debug(f"Skipping test client {pydantic_client.fullName}")
-                    continue
-                prev_clients[pydantic_client.id] = pydantic_client
-            except Exception:
-                logger.exception(
-                    f"Failed to create ClientFromDB for ID {client_data.get('id', 'Unknown')}"
-                )
+    for client_data in clients:
+        try:
+            pydantic_client = ClientFromDB(
+                **client_data,
+                questionnaires=questionnaires_by_client[client_data["id"]],
+            )
+            if pydantic_client.fullName.lower() in TEST_NAMES_LOWER:
+                logger.debug(f"Skipping test client {pydantic_client.fullName}")
+                continue
+            prev_clients[pydantic_client.id] = pydantic_client
+        except Exception:
+            logger.exception(
+                f"Failed to create ClientFromDB for ID {client_data.get('id', 'Unknown')}"
+            )
 
     return prev_clients, failed_prev_clients
 
 
-def get_failures_from_db(config: Config) -> dict[int, FailedClientFromDB]:
-    """Get the failed clients from the database."""
-    db_connection = get_db(config)
+def get_failures_from_db(
+    cursor, clients: Collection[dict]
+) -> dict[int, FailedClientFromDB]:
+    """Build failed clients from unresolved failures for the given active client rows."""
+    client_failures: dict[int, list[dict]] = defaultdict(list)
+    cursor.execute("SELECT * FROM emr_failure WHERE reminded < 100")
+    for failure in cursor.fetchall():
+        client_failures[failure["clientId"]].append(failure)
 
-    client_failures: dict[int, list[dict]] = {}
-    client_notes: dict[int, dict] = {}
-
-    with db_connection, db_connection.cursor() as cursor:
-        sql = "SELECT * FROM emr_failure"
-        cursor.execute(sql)
-        for failure in cursor.fetchall():
-            client_id = failure["clientId"]
-            if client_id not in client_failures:
-                client_failures[client_id] = []
-            client_failures[client_id].append(failure)
-
-        sql = "SELECT * FROM emr_note"
-        cursor.execute(sql)
-        for note in cursor.fetchall():
-            client_notes[note["clientId"]] = note
-
-        sql = "SELECT * FROM emr_client WHERE status IS NOT FALSE"
-        cursor.execute(sql)
-        clients_data = cursor.fetchall()
+    cursor.execute("SELECT * FROM emr_note")
+    client_notes = {note["clientId"]: note for note in cursor.fetchall()}
 
     failed_clients: dict[int, FailedClientFromDB] = {}
-    for client_data in clients_data:
+    for client_data in clients:
         client_id = client_data["id"]
-        failures = client_failures.get(client_id, [])
-        note = client_notes.get(client_id)
-
-        eligible_failures = [f for f in failures if f.get("reminded", 0) < 100]
-
-        if eligible_failures:
-            client_final_data = {
-                **client_data,
-                "failure": eligible_failures,
-                "note": note,
-            }
-
-            try:
-                pydantic_client = FailedClientFromDB.model_validate(client_final_data)
-                failed_clients[client_id] = pydantic_client
-            except Exception:
-                logger.exception(
-                    f"Failed to create FailedClientFromDB for ID {client_id}"
-                )
+        if client_id not in client_failures:
+            continue
+        try:
+            failed_clients[client_id] = FailedClientFromDB.model_validate(
+                {
+                    **client_data,
+                    "failure": client_failures[client_id],
+                    "note": client_notes.get(client_id),
+                }
+            )
+        except Exception:
+            logger.exception(f"Failed to create FailedClientFromDB for ID {client_id}")
 
     return failed_clients
 
@@ -576,7 +556,7 @@ def get_all_evaluators_info(config: Config) -> dict[int, dict]:
     db_connection = get_db(config)
 
     try:
-        with db_connection.cursor() as cursor:
+        with db_connection, db_connection.cursor() as cursor:
             cursor.execute("SELECT * FROM emr_evaluator")
             results = cursor.fetchall()
 
@@ -633,27 +613,35 @@ def save_new_tracked_reports(
     logger.info(f"Saved {affected} new piecework tracking entries to DB")
 
 
-def update_tracking_writer(config: Config, client_id: int, writer_email: str) -> None:
-    """Update the writer email for a piecework report tracking entry."""
+def update_tracking_writers(config: Config, writer_emails: dict[int, str]) -> None:
+    """Set the writer email on each client's piecework report tracking entry.
+
+    All in one transaction. A rerun on the same day re-selects these clients
+    (their tracked date is today) and sets the same emails again.
+    """
+    if not writer_emails:
+        return
     db_connection = get_db(config)
     with db_connection, db_connection.cursor() as cursor:
-        cursor.execute(
-            "UPDATE emr_piecework_report_tracking SET writerEmail = %s WHERE clientId = %s",
-            (writer_email, client_id),
-        )
-        record_audit_log(
-            db_connection,
-            "internal.piecework.setWriter",
-            client_id,
-            detail={"writerEmail": writer_email},
-        )
-        db_connection.commit()
-        if cursor.rowcount == 0:
-            logger.warning(
-                f"No piecework tracking row found for clientId {client_id}; "
-                "writer email was not set (the tracking row was likely never "
-                "inserted)"
+        for client_id, writer_email in writer_emails.items():
+            cursor.execute(
+                "UPDATE emr_piecework_report_tracking SET writerEmail = %s WHERE clientId = %s",
+                (writer_email, client_id),
             )
+            # Per-row execute (not executemany) so a missing row is named.
+            if cursor.rowcount == 0:
+                logger.warning(
+                    f"No piecework tracking row found for clientId {client_id}; "
+                    "writer email was not set (the tracking row was likely never "
+                    "inserted)"
+                )
+            record_audit_log(
+                db_connection,
+                "internal.piecework.setWriter",
+                client_id,
+                detail={"writerEmail": writer_email},
+            )
+        db_connection.commit()
 
 
 def get_appointments(
@@ -815,71 +803,69 @@ def update_questionnaires_in_db(
 ):
     """Update questionnaires in the database, setting status, reminded count, and last reminded date.
 
-    Only logs an audit entry for questionnaires whose status, reminded count,
-    or last-reminded date actually changed, and only the fields that changed,
-    rather than every questionnaire's full current state on every call.
+    Loads each client's stored rows in one query and only rewrites the ones
+    that changed; the rest just get updatedAt bumped so it still shows when
+    they were last checked. Only logs an audit entry for changed
+    questionnaires, and only the fields that changed. Commits per client.
     """
     db_connection = get_db(config)
-    with db_connection:
-        with db_connection.cursor() as cursor:
-            for client in clients:
-                changed_questionnaires = []
-                for questionnaire in client.questionnaires:
+    with db_connection, db_connection.cursor() as cursor:
+        for client in clients:
+            cursor.execute(
+                """
+                SELECT id, questionnaireType, sent, status, reminded, lastReminded
+                FROM `emr_questionnaire` WHERE clientId=%s
+                """,
+                (client.id,),
+            )
+            stored_rows: dict[tuple, list[dict]] = defaultdict(list)
+            for row in cursor.fetchall():
+                stored_rows[(row["questionnaireType"], row["sent"])].append(row)
+
+            unchanged_ids = []
+            changed_questionnaires = []
+            for questionnaire in client.questionnaires:
+                new_values = {
+                    "status": questionnaire["status"],
+                    "reminded": questionnaire["reminded"],
+                    "lastReminded": questionnaire["lastReminded"],
+                }
+                key = (questionnaire["questionnaireType"], questionnaire["sent"])
+                for row in stored_rows.get(key, []):
+                    diff = _diff_fields(row, new_values)
+                    if not diff:
+                        unchanged_ids.append(row["id"])
+                        continue
                     cursor.execute(
                         """
-                        SELECT status, reminded, lastReminded FROM `emr_questionnaire`
-                        WHERE clientId=%s AND sent <=> %s AND questionnaireType=%s
-                        """,
-                        (
-                            client.id,
-                            questionnaire["sent"],
-                            questionnaire["questionnaireType"],
-                        ),
-                    )
-                    previous = cursor.fetchone() or {}
-
-                    sql = """
                         UPDATE `emr_questionnaire`
                         SET status=%s, reminded=%s, lastReminded=%s, updatedAt = NOW()
-                        WHERE clientId=%s AND sent <=> %s AND questionnaireType=%s
-                    """
-
-                    values = (
-                        questionnaire["status"],
-                        questionnaire["reminded"],
-                        questionnaire["lastReminded"],
-                        client.id,
-                        questionnaire["sent"],
-                        questionnaire["questionnaireType"],
+                        WHERE id=%s
+                        """,
+                        (*new_values.values(), row["id"]),
                     )
-
-                    cursor.execute(sql, values)
-
-                    diff = _diff_fields(
-                        previous,
+                    changed_questionnaires.append(
                         {
-                            "status": questionnaire["status"],
-                            "reminded": questionnaire["reminded"],
-                            "lastReminded": questionnaire["lastReminded"],
-                        },
+                            "questionnaireType": questionnaire["questionnaireType"],
+                            "sent": questionnaire["sent"],
+                            **diff,
+                        }
                     )
-                    if diff:
-                        changed_questionnaires.append(
-                            {
-                                "questionnaireType": questionnaire["questionnaireType"],
-                                "sent": questionnaire["sent"],
-                                **diff,
-                            }
-                        )
 
-                if changed_questionnaires:
-                    record_audit_log(
-                        db_connection,
-                        "internal.questionnaire.bulkUpdate",
-                        client.id,
-                        detail={"questionnaires": changed_questionnaires},
-                    )
-        db_connection.commit()
+            if unchanged_ids:
+                placeholders = ", ".join(["%s"] * len(unchanged_ids))
+                cursor.execute(
+                    f"UPDATE `emr_questionnaire` SET updatedAt = NOW() WHERE id IN ({placeholders})",
+                    unchanged_ids,
+                )
+            if changed_questionnaires:
+                record_audit_log(
+                    db_connection,
+                    "internal.questionnaire.bulkUpdate",
+                    client.id,
+                    detail={"questionnaires": changed_questionnaires},
+                )
+            db_connection.commit()
 
 
 def save_response_text(config: Config, client_id: int, reply: str):
@@ -1344,31 +1330,35 @@ def get_most_recent_daeval_appointment_dates(config: Config) -> dict[int, date]:
     return _get_most_recent_appointment_dates(config, ("DAEVAL",))
 
 
-def get_self_report_writer_for_client(config: Config, client_id: int) -> str | None:
-    """Return the providerName of the most recent non-billing-only 96136 appointment's
-    evaluator for this client, if that evaluator has writesOwnReports=True. Otherwise None."""
+def get_self_report_writers(config: Config, client_ids: list[int]) -> dict[int, str]:
+    """Map each client id to the providerName of the evaluator on their most recent
+    non-billing-only 96136 appointment among evaluators with writesOwnReports=True.
+    Clients with no such appointment are left out."""
+    if not client_ids:
+        return {}
+    placeholders = ", ".join(["%s"] * len(client_ids))
     db_connection = get_db(config)
     try:
         with db_connection, db_connection.cursor() as cursor:
-            sql = """
-                SELECT e.providerName
+            sql = f"""
+                SELECT a.clientId, e.providerName
                 FROM emr_appointment a
                 JOIN emr_evaluator e ON a.evaluatorNpi = e.npi
-                WHERE a.clientId = %s
+                WHERE a.clientId IN ({placeholders})
                   AND a.billingOnly = 0
                   AND a.cancelled = 0
                   AND a.cpt LIKE %s
                   AND e.writesOwnReports = 1
-                ORDER BY a.startTime DESC
-                LIMIT 1
+                ORDER BY a.startTime ASC
             """
-            cursor.execute(sql, (client_id, "%96136%"))
-            row = cursor.fetchone()
-            if row:
-                return str(row["providerName"])
+            cursor.execute(sql, (*client_ids, "%96136%"))
+            # Ascending order, so the latest appointment per client wins.
+            return {
+                row["clientId"]: str(row["providerName"]) for row in cursor.fetchall()
+            }
     except Exception:
-        logger.exception(f"Failed to look up self-report writer for client {client_id}")
-    return None
+        logger.exception("Failed to look up self-report writers")
+    return {}
 
 
 def get_most_recent_failure(

@@ -190,3 +190,16 @@ class TestBatchUpdatePunchList:
         rows = [["Name", "Client ID", "DA Qs Done"], ["A", "1"]]
         batch = self._run(monkeypatch, rows, [("1", "DA Qs Done", "FALSE")])
         batch.assert_called_once()
+
+
+def test_find_or_create_drive_folder_escapes_the_name_in_the_query():
+    service = MagicMock()
+    service.files().list().execute.return_value = {
+        "files": [{"id": "f1", "webViewLink": "link"}]
+    }
+
+    result = google.find_or_create_drive_folder(service, "parent", "O'Brien \\ Co")
+
+    query = service.files().list.call_args.kwargs["q"]
+    assert query.startswith("name='O\\'Brien \\\\ Co' and 'parent' in parents")
+    assert result == ("f1", "link")

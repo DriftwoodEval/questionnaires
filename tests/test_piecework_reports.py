@@ -170,7 +170,9 @@ class TestPrepareDetailData:
                 start_time=datetime(2024, 1, 2, 9, 0),
             ),
         ]
-        details = piecework_module.prepare_detail_data(appointments, EVALUATORS, None)
+        details, combined = piecework_module.prepare_detail_data(
+            appointments, EVALUATORS, None
+        )
         assert details["Dr. A"] == [
             {
                 "WORKER": "Dr. A",
@@ -179,18 +181,22 @@ class TestPrepareDetailData:
                 "TYPE": "EVAL",
             }
         ]
-        assert details["__COMBINED_DETAIL_DATA__"] == details["Dr. A"]
+        assert combined == details["Dr. A"]
 
     def test_cancelled_appointments_excluded(self, piecework_module):
         appointments = [make_appointment(cancelled=True)]
-        details = piecework_module.prepare_detail_data(appointments, EVALUATORS, None)
-        assert details["__COMBINED_DETAIL_DATA__"] == []
+        _details, combined = piecework_module.prepare_detail_data(
+            appointments, EVALUATORS, None
+        )
+        assert combined == []
 
     def test_report_clients_add_report_rows(self, piecework_module):
         report_clients = pd.DataFrame(
             [{"Writer Name": "Dr. A", "Client Name": "Client B"}]
         )
-        details = piecework_module.prepare_detail_data([], EVALUATORS, report_clients)
+        details, _combined = piecework_module.prepare_detail_data(
+            [], EVALUATORS, report_clients
+        )
         assert details["Dr. A"] == [
             {
                 "WORKER": "Dr. A",
@@ -205,6 +211,8 @@ class TestPrepareDetailData:
             make_appointment(client_name="Later", start_time=datetime(2024, 1, 5)),
             make_appointment(client_name="Earlier", start_time=datetime(2024, 1, 1)),
         ]
-        details = piecework_module.prepare_detail_data(appointments, EVALUATORS, None)
+        details, _combined = piecework_module.prepare_detail_data(
+            appointments, EVALUATORS, None
+        )
         clients_in_order = [row["CLIENT"] for row in details["Dr. A"]]
         assert clients_in_order == ["Earlier", "Later"]

@@ -1,12 +1,9 @@
-import re
 from collections import Counter, defaultdict
-from datetime import datetime
-from time import sleep, strftime, strptime
+from time import sleep
 
 import pandas as pd
 import typer
 from dateutil.relativedelta import relativedelta
-from driftwood_common.constants import BUSINESS_TIMEZONE
 from driftwood_common.log_format import json_log_format
 from driftwood_common.timezone import now_business
 from loguru import logger
@@ -15,7 +12,6 @@ from selenium.common.exceptions import (
     NoSuchElementException,
     TimeoutException,
 )
-from selenium.webdriver.common.by import By
 from selenium.webdriver.remote.webdriver import WebDriver
 
 from utils.custom_types import Config, Services
@@ -32,7 +28,7 @@ from utils.database import (
     update_failure_in_db,
     update_questionnaire_in_db,
 )
-from utils.google import get_punch_list, update_punch_list
+from utils.google import batch_update_punch_list, get_punch_list
 from utils.messages import format_ta_message
 from utils.misc import (
     add_failure as _add_failure,
@@ -76,12 +72,22 @@ from utils.questionnaires import (
     normalize_q_name,
 )
 from utils.selenium import (
-    find_element,
     initialize_selenium,
 )
 from utils.task_tracker import track_task
 
 app = typer.Typer()
+
+# Earlier failures that a live run retries instead of skipping the client.
+RETRYABLE_FAILURES = [
+    "too young",
+    "portal not opened",
+    "docs not signed",
+    "not in db",
+    "no dob",
+    "unable to find client",
+    "unknown questionnaire needs",
+]
 
 
 logger.remove()
@@ -380,82 +386,16 @@ def assign_questionnaire(
     raise ValueError("Unsupported questionnaire type")
 
 
-def extract_client_data(driver: WebDriver) -> dict[str, str | int]:
-    """Extracts client data from TherapyAppointment client profile page.
-
-    Args:
-        driver (WebDriver): The Selenium WebDriver instance used for
-            browser automation.
-
-    Returns:
-        dict[str, str | int]: A dictionary containing the following client data:
-            - firstname (str)
-            - lastname (str)
-            - account_number (str)
-            - birthdate (str): formatted as "%Y/%m/%d"
-            - gender (str): one of "Male", "Female", or "Other"
-            - age (int): the client's age in years
-            - phone_number (str): the client's phone number
-    """
-    logger.debug("Attempting to extract client data")
-    name = find_element(driver, By.CLASS_NAME, "text-h4").text
-    firstname = name.split(" ")[0]
-    lastname = name.split(" ")[-1]
-    # If client has a suffix, remove it
-    if lastname.lower() in [
-        "jr",
-        "sr",
-        "ii",
-        "iii",
-        "iv",
-        "v",
-        "vi",
-        "vii",
-        "viii",
-        "ix",
-        "x",
-    ]:
-        lastname = name.split(" ")[-2]
-    account_number_element = find_element(
-        driver, By.XPATH, "//div[contains(normalize-space(text()), 'Account #')]"
-    ).text
-    account_number = account_number_element.split(" ")[-1]
-    birthdate_element = find_element(
-        driver, By.XPATH, "//div[contains(normalize-space(text()), 'DOB ')]"
-    ).text
-    birthdate_str = birthdate_element.split(" ")[-1]
-    birthdate = strftime("%Y/%m/%d", strptime(birthdate_str, "%m/%d/%Y"))
-    phone_number_element = find_element(
-        driver, By.CSS_SELECTOR, "a[aria-description=' current default phone'"
-    )
-    sleep(0.5)
-    phone_number = phone_number_element.text
-    phone_number = re.sub(r"\D", "", phone_number)
-    gender_title_element = find_element(
-        driver,
-        By.XPATH,
-        "//div[contains(normalize-space(text()), 'Gender') and contains(@class, 'v-list-item__title')]",
-    )
-    gender_element = gender_title_element.find_element(
-        By.XPATH, "following-sibling::div"
-    )
-    sleep(0.5)
-    gender = gender_element.text.split(" ")[0]
-
-    age = relativedelta(
-        now_business(BUSINESS_TIMEZONE).replace(tzinfo=None),
-        datetime.strptime(birthdate, "%Y/%m/%d"),
-    ).years
-    logger.success("Returned client data")
-    return {
-        "firstname": firstname,
-        "lastname": lastname,
-        "account_number": account_number,
-        "birthdate": birthdate,
-        "gender": gender,
-        "age": age,
-        "phone_number": phone_number,
-    }
+def resolve_previous_failure(config: Config, client, reason: str) -> None:
+    """Marks the client's earlier failure resolved once it passes the check that caused it."""
+    if client.get("Previous Error") == reason:
+        update_failure_in_db(
+            config=config,
+            client_id=client["Client ID"],
+            reason=reason,
+            da_eval=client["daeval"],
+            resolved=True,
+        )
 
 
 def diagnose_client(
@@ -521,7 +461,7 @@ def diagnose_client(
                 f"Result: not sent this run, retried later ({len(deferrals)} deferral(s) above)"
             )
         else:
-            logger.info("Result: ready — client would be picked up by a qsend run")
+            logger.info("Result: ready (client would be picked up by a qsend run)")
 
     # 1. Are questionnaires actually needed?
     is_adhd = client["For"] == "ADHD"
@@ -565,7 +505,7 @@ def diagnose_client(
         )
 
     # 4. Previous failures
-    # Compute daeval the same way get_clients_to_send() does — check_client_failed
+    # Compute daeval the same way get_clients_to_send() does; check_client_failed
     # branches on it, so without it the check always returns (False, None).
     da_sent = client.get("DA Qs Sent") == "TRUE"
     eval_sent = client.get("EVAL Qs Sent") == "TRUE"
@@ -586,16 +526,7 @@ def diagnose_client(
     previously_failed, error = check_client_failed(prev_failed_clients, client)
     if not previously_failed:
         ok("No blocking previous failures")
-    elif error in [
-        "too young",
-        "too old",
-        "portal not opened",
-        "docs not signed",
-        "not in db",
-        "no dob",
-        "unable to find client",
-        "unknown questionnaire needs",
-    ]:
+    elif error in RETRYABLE_FAILURES:
         # Earlier failure on file; a live run retries it, so it doesn't block
         # unless a live check below fails again.
         warn(f"Previous retryable failure on file (will be retried): {error}")
@@ -605,7 +536,7 @@ def diagnose_client(
     # 5. Language
     lang = client.get("Language", "")
     if lang in ["", "English", "Spanish"]:
-        ok(f"Language: {lang or '(blank — treated as English)'}")
+        ok(f"Language: {lang or '(blank, treated as English)'}")
     else:
         fail(f"Unsupported language: {lang}")
 
@@ -637,8 +568,8 @@ def diagnose_client(
         return
 
     # 8. Live TherapyAppointment state (portal opened, docs signed) and the
-    # concrete questionnaire battery. Logs into TA only — never WPS, QGlobal,
-    # or MHS — and generates or sends nothing.
+    # concrete questionnaire battery. Logs into TA only (never WPS, QGlobal,
+    # or MHS) and generates or sends nothing.
     eval_dates = get_most_recent_eval_appointment_dates(config)
     eval_date = eval_dates.get(client_from_db.id)
     age = relativedelta(
@@ -669,11 +600,11 @@ def diagnose_client(
             if check_if_opened_portal(driver):
                 ok("Portal opened")
             else:
-                defer("Portal not opened (retryable — send is deferred until it is)")
+                defer("Portal not opened (retryable; send is deferred until it is)")
             if check_if_docs_signed(driver, age=age):
                 ok("Docs signed")
             else:
-                defer("Docs not signed (retryable — send is deferred until they are)")
+                defer("Docs not signed (retryable; send is deferred until they are)")
         else:
             logger.info("Spanish-speaking, portal/docs checks skipped")
     finally:
@@ -809,15 +740,7 @@ def main(
                 )
                 if previously_failed and error is not None:
                     client["Previous Error"] = error
-                    if error not in [
-                        "too young",
-                        "portal not opened",
-                        "docs not signed",
-                        "not in db",
-                        "no dob",
-                        "unable to find client",
-                        "unknown questionnaire needs",
-                    ]:
+                    if error not in RETRYABLE_FAILURES:
                         logger.log(
                             "NOTICE",
                             f"{client['Client Name']} has already failed to send",
@@ -918,14 +841,7 @@ def main(
                     )
                     continue
 
-                if client.get("Previous Error") == "too young":
-                    update_failure_in_db(
-                        config=config,
-                        client_id=client["Client ID"],
-                        reason=client["Previous Error"],
-                        da_eval=client["daeval"],
-                        resolved=True,
-                    )
+                resolve_previous_failure(config, client, "too young")
 
                 if str(questionnaires_needed) == "Too old":
                     logger.log(
@@ -943,15 +859,6 @@ def main(
                     )
                     continue
 
-                if client.get("Previous Error") == "too old":
-                    update_failure_in_db(
-                        config=config,
-                        client_id=client["Client ID"],
-                        reason=client["Previous Error"],
-                        da_eval=client["daeval"],
-                        resolved=True,
-                    )
-
                 client_url = ""
                 if client["Language"] != "Spanish":
                     # Spanish-speaking clients will never open the portal, so we don't need to check if they have signed in
@@ -968,14 +875,7 @@ def main(
                             daeval=client["daeval"],
                         )
                         continue
-                    if client.get("Previous Error") == "unable to find client":
-                        update_failure_in_db(
-                            config=config,
-                            client_id=client["Client ID"],
-                            reason="unable to find client",
-                            da_eval=client["daeval"],
-                            resolved=True,
-                        )
+                    resolve_previous_failure(config, client, "unable to find client")
                     if not check_if_opened_portal(driver):
                         logger.log(
                             "NOTICE", f"{client['Client Name']} has not opened portal"
@@ -991,14 +891,7 @@ def main(
                             daeval=client["daeval"],
                         )
                         continue
-                    if client.get("Previous Error") == "portal not opened":
-                        update_failure_in_db(
-                            config=config,
-                            client_id=client["Client ID"],
-                            reason=client["Previous Error"],
-                            da_eval=client["daeval"],
-                            resolved=True,
-                        )
+                    resolve_previous_failure(config, client, "portal not opened")
 
                     if not check_if_docs_signed(driver, age=client["Age"]):
                         logger.log(
@@ -1015,14 +908,7 @@ def main(
                             daeval=client["daeval"],
                         )
                         continue
-                    if client.get("Previous Error") == "docs not signed":
-                        update_failure_in_db(
-                            config=config,
-                            client_id=client["Client ID"],
-                            reason=client["Previous Error"],
-                            da_eval=client["daeval"],
-                            resolved=True,
-                        )
+                    resolve_previous_failure(config, client, "docs not signed")
 
             except (NoSuchElementException, TimeoutException) as e:
                 logger.error(f"Element not found: {e}")
@@ -1248,14 +1134,22 @@ def main(
                         phone_number=client["Phone Number"],
                     )
                     daeval = client["daeval"]
-                    client_id = client["Client ID"]
-                    if daeval == "DA":
-                        update_punch_list(config, client_id, "DA Qs Sent", "TRUE")
-                    elif daeval == "EVAL":
-                        update_punch_list(config, client_id, "EVAL Qs Sent", "TRUE")
-                    elif daeval == "DAEVAL":
-                        update_punch_list(config, client_id, "DA Qs Sent", "TRUE")
-                        update_punch_list(config, client_id, "EVAL Qs Sent", "TRUE")
+                    sent_columns = {
+                        "DA": ["DA Qs Sent"],
+                        "EVAL": ["EVAL Qs Sent"],
+                        "DAEVAL": ["DA Qs Sent", "EVAL Qs Sent"],
+                    }.get(daeval, [])
+                    try:
+                        batch_update_punch_list(
+                            config,
+                            [
+                                (client["Client ID"], column, "TRUE")
+                                for column in sent_columns
+                            ],
+                        )
+                    except Exception:
+                        # The send already happened; keep going so the DB still records it.
+                        logger.exception("Failed to update Punch List")
 
                     if daeval == "EVAL":
                         matching_appointment_date = eval_dates.get(client_from_db.id)

@@ -1,6 +1,7 @@
 import json
 import sys
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
@@ -66,9 +67,9 @@ from utils.platforms.therapyappointment import (
     resend_portal_invite,
 )
 from utils.questionnaires import (
+    PENDING_STATUSES,
     all_questionnaires_done,
-    check_battery_completeness,
-    check_battery_sent,
+    check_batteries,
     check_if_ignoring,
     check_questionnaires,
     filter_inactive_and_not_pending,
@@ -137,7 +138,7 @@ def _serialize_email_info(email_info: AdminEmailInfo) -> dict:
 
 
 def _deserialize_email_info(data: dict) -> AdminEmailInfo:
-    """Inverse of _serialize_email_info — rebuilds pydantic clients from the "_type" tag."""
+    """Inverse of _serialize_email_info: rebuilds pydantic clients from the "_type" tag."""
 
     def deserialize_call_client(
         d: dict,
@@ -221,7 +222,7 @@ def _merge_email_infos(infos: list[AdminEmailInfo]) -> AdminEmailInfo:
                 seen_errors.add(error)
                 merged["errors"].append(error)
 
-    # A client in "completed" has finished their objectives — remove them from "call"
+    # A client in "completed" has finished their objectives; remove them from "call"
     merged["call"] = [c for c in merged["call"] if c.id not in seen_completed]
 
     return merged
@@ -251,6 +252,143 @@ def _load_pending_email() -> list[AdminEmailInfo]:
 
 # Failure reasons the client can act on, so the only ones worth texting about.
 REMINDABLE_FAILURE_REASONS = ("portal not opened", "docs not signed")
+
+# Once Quo says it's out of credits, no later send this run is attempted.
+QUO_CREDITS_ERROR = "Quo API needs more credits to send messages."
+
+# Each worker polls one message at a time, at most about once a second, which
+# keeps delivery checks under Quo's 10 calls per second.
+DELIVERY_CHECK_WORKERS = 4
+
+# Per kind of text: (name used in logs, reason shown to staff when undelivered).
+DELIVERY_LABELS = {
+    "reminder": ("message", "Did not deliver within timeout"),
+    "referral": ("referral msg", "New referral: did not deliver within timeout"),
+    "forms": (
+        "charter-school forms msg",
+        "Charter-school forms: did not deliver within timeout",
+    ),
+}
+
+
+def out_of_credits(email_info: AdminEmailInfo) -> bool:
+    return QUO_CREDITS_ERROR in email_info["errors"]
+
+
+def text_clients(
+    quo: Quo,
+    email_info: AdminEmailInfo,
+    numbers_sent: list[str],
+    clients: Sequence[ClientFromDB | ClientWithQuestionnaires],
+    message: str,
+    *,
+    phone_number: str,
+    what: str = "message",
+    label: str = "",
+    user_blame: str | None = None,
+) -> str | None:
+    """Sends one text covering `clients` and returns its Quo message id.
+
+    On failure, records why against every client and returns None. `label`
+    prefixes the failure reasons shown to staff (e.g. "New referral").
+    """
+
+    def fail(reason: str) -> None:
+        text = f"{label}: {reason}" if label else reason[:1].upper() + reason[1:]
+        email_info["failed"].extend((c, text) for c in clients)
+
+    try:
+        sent = quo.send_text(
+            message, phone_number, user_blame=user_blame, mark_done=True
+        )
+    except InvalidPhoneNumberError as e:
+        for c in clients:
+            logger.error(f"Invalid phone number for {c.fullName}: {e}")
+        fail(f"invalid phone number: {phone_number}")
+        return None
+    except NotEnoughCreditsError:
+        logger.critical(
+            "Aborting all further message sends due to insufficient credits."
+        )
+        if not out_of_credits(email_info):
+            email_info["errors"].append(QUO_CREDITS_ERROR)
+        return None
+
+    if not sent or "id" not in sent:
+        for c in clients:
+            logger.error(f"Failed to send {what} to {c.fullName}")
+        fail("failed to send text request")
+        return None
+
+    numbers_sent.append(phone_number)
+    return sent["id"]
+
+
+def report_deliveries(
+    config: Config,
+    quo: Quo,
+    deliveries: list[tuple[ClientFromDB | ClientWithQuestionnaires, str, str]],
+    email_info: AdminEmailInfo,
+) -> None:
+    """Waits for each (client, message id, kind) text to deliver and records the ones that didn't.
+
+    Clients who shared one text share its message id, so each id is polled
+    once and its result applies to all of them.
+    """
+    message_ids = list(dict.fromkeys(message_id for _, message_id, _ in deliveries))
+    logger.info(f"Starting status check for {len(message_ids)} message(s).")
+    with ThreadPoolExecutor(max_workers=DELIVERY_CHECK_WORKERS) as executor:
+        delivered = dict(
+            zip(
+                message_ids,
+                executor.map(quo.check_text_delivered, message_ids),
+                strict=True,
+            )
+        )
+
+    for client, message_id, kind in deliveries:
+        set_log_client(client.id)
+        what, undelivered_reason = DELIVERY_LABELS[kind]
+        if not delivered[message_id]:
+            logger.error(
+                f"Failed to deliver {what} to {client.fullName} ({message_id})"
+            )
+            email_info["failed"].append((client, undelivered_reason))
+            continue
+        logger.success(f"Delivered {what} to {client.fullName} ({message_id})")
+        if kind == "forms":
+            try:
+                log_charter_school_forms_texted(config, client.id, message_id)
+            except Exception as e:
+                logger.error(
+                    f"Failed to log charter-school forms msg for {client.fullName}: {e}"
+                )
+    set_log_client(None)
+
+
+def battery_updates(
+    clients: Iterable[ClientWithQuestionnaires],
+    rules: list[dict],
+    eval_dates: dict[int, date],
+    *,
+    verbose: bool = False,
+) -> list[tuple[str, str, str]]:
+    """Punch list (client id, column, value) cells for the DA/EVAL Qs Done/Sent
+    columns. A battery with no applicable rule is left out."""
+    updates: list[tuple[str, str, str]] = []
+    for client in clients:
+        (da_sent, eval_sent), (da_done, eval_done) = check_batteries(
+            client, rules, verbose, eval_dates.get(client.id)
+        )
+        for column, value in (
+            ("DA Qs Done", da_done),
+            ("EVAL Qs Done", eval_done),
+            ("DA Qs Sent", da_sent),
+            ("EVAL Qs Sent", eval_sent),
+        ):
+            if value is not None:
+                updates.append((str(client.id), column, str(value).upper()))
+    return updates
 
 
 def build_failure_message(
@@ -310,7 +448,7 @@ def reconcile_reminders_from_history(
         f"but the stored count is {most_recent_q['reminded']}. Raising it."
     )
     for q in client.questionnaires:
-        if q["status"] not in ("PENDING", "POSTDA_PENDING", "POSTEVAL_PENDING"):
+        if q["status"] not in PENDING_STATUSES:
             continue
         q["reminded"] = max(q["reminded"], reminded)
         if q["lastReminded"] is None or q["lastReminded"] < last_reminded:
@@ -378,9 +516,9 @@ def sent_reminder_recently(
 def mark_questionnaires_reminded(client: ClientWithQuestionnaires) -> None:
     """Counts one more reminder sent today against the client's pending questionnaires."""
     for q in client.questionnaires:
-        if q["status"] in ("PENDING", "POSTDA_PENDING", "POSTEVAL_PENDING"):
+        if q["status"] in PENDING_STATUSES:
             q["reminded"] += 1
-            q["lastReminded"] = date.today()
+            q["lastReminded"] = now_business().date()
 
 
 def should_send_reminder(
@@ -413,27 +551,29 @@ def check_failures(
     logger.debug("Checking on failures for clients")
     # Matches the "too young for asd"/"too young for adhd" failure reasons below:
     # ASD questionnaires require the client to be at least 2, ADHD at least 5.
-    two_years_ago = date.today() - relativedelta(years=2)
-    five_years_ago = date.today() - relativedelta(years=5)
+    two_years_ago = now_business().date() - relativedelta(years=2)
+    five_years_ago = now_business().date() - relativedelta(years=5)
 
     total = len(failed_clients)
     for done, (client_id, client) in enumerate(failed_clients.items(), start=1):
         set_log_client(client_id)
+        # Both portal checks read the same client page, so open it once.
+        if any(f["reason"] in REMINDABLE_FAILURE_REASONS for f in client.failure):
+            go_to_client(driver, services, str(client_id))
         for failure_data in client.failure:
             reason = failure_data["reason"]
             is_resolved = False
 
-            if reason in ["portal not opened", "docs not signed"]:
-                go_to_client(driver, services, str(client_id))
-                if reason == "portal not opened":
-                    is_resolved = check_if_opened_portal(driver)
-                elif reason == "docs not signed":
-                    age = (
-                        relativedelta(date.today(), client.dob).years
-                        if client.dob is not None
-                        else None
-                    )
-                    is_resolved = check_if_docs_signed(driver, age=age)
+            if reason == "portal not opened":
+                is_resolved = check_if_opened_portal(driver)
+
+            elif reason == "docs not signed":
+                age = (
+                    relativedelta(now_business().date(), client.dob).years
+                    if client.dob is not None
+                    else None
+                )
+                is_resolved = check_if_docs_signed(driver, age=age)
 
             elif reason == "too young for asd" and client.dob is not None:
                 is_resolved = client.dob < two_years_ago
@@ -473,6 +613,8 @@ def send_failure_reminders(
 ) -> None:
     """Sends one failure reminder text per (phone number, reason) group of due clients."""
     for (phone_number, reason), due in pending_failures.items():
+        if out_of_credits(email_info):
+            break
         group = due
         names = " and ".join(c.fullName for c, _ in group)
         if phone_number in numbers_sent:
@@ -502,7 +644,7 @@ def send_failure_reminders(
                         c.id,
                         reason,
                         reminded=reminded_count + 1,
-                        last_reminded=date.today(),
+                        last_reminded=now_business().date(),
                     )
             continue
 
@@ -544,37 +686,34 @@ def send_failure_reminders(
             logger.info(f"[DRY RUN] Would text {names} ({phone_number}):\n{message}")
             continue
 
-        try:
-            attempt_text = quo.send_text(message, phone_number, mark_done=True)
-        except InvalidPhoneNumberError as e:
-            for c, _ in group:
-                logger.error(f"Invalid phone number for {c.fullName}: {e}")
-                email_info["failed"].append(
-                    (c, f"Invalid phone number: {phone_number}")
-                )
-            continue
-        except NotEnoughCreditsError:
-            logger.critical(
-                "Aborting all further message sends due to insufficient credits."
-            )
-            email_info["errors"].append("Quo API needs more credits to send messages.")
-            break
-
-        if not attempt_text or "id" not in attempt_text:
-            for c, _ in group:
-                logger.error(f"Failed to send message to {c.fullName}")
-                email_info["failed"].append((c, "Failed to send text request"))
+        message_id = text_clients(
+            quo,
+            email_info,
+            numbers_sent,
+            [c for c, _ in group],
+            message,
+            phone_number=phone_number,
+        )
+        if message_id is None:
             continue
 
-        numbers_sent.append(phone_number)
-        for c, _ in group:
+        for c, reminded_count in group:
             set_log_client(c.id)
-            messages_sent.append((c, attempt_text["id"], reason))
+            messages_sent.append((c, message_id, "reminder"))
+            # Quo accepted the text, so it counts as sent whether or not
+            # delivery is confirmed. Undelivered texts are reported to staff.
+            update_failure_in_db(
+                config,
+                c.id,
+                reason,
+                reminded=reminded_count + 1,
+                last_reminded=now_business().date(),
+            )
             try:
                 log_questionnaire_msg(
                     config,
                     c.id,
-                    attempt_text["id"],
+                    message_id,
                     is_failure_reminder=True,
                     failure_reason=reason,
                 )
@@ -612,78 +751,26 @@ def main(
     ),
 ):
     """Main function for qreceive.py."""
-    if sync_batteries:
+    if sync_batteries or debug_batteries:
         services, config = load_config()
         rules = get_questionnaire_rules(config)
         eval_dates = get_most_recent_eval_appointment_dates(config)
         clients_raw, _ = get_previous_clients(config, failed=False)
         clients_with_qs = validate_questionnaires(clients_raw)
-        logger.info(f"Syncing battery columns for {len(clients_with_qs)} clients")
-        sync_updates: list[tuple[str, str, str]] = []
-        for client in clients_with_qs.values():
-            eval_date = eval_dates.get(client.id)
-            da_done, eval_done = check_battery_completeness(
-                client, rules, most_recent_eval_date=eval_date
-            )
-            da_sent, eval_sent = check_battery_sent(
-                client, rules, most_recent_eval_date=eval_date
-            )
-            if da_done is True:
-                sync_updates.append((str(client.id), "DA Qs Done", "TRUE"))
-            elif da_done is False:
-                sync_updates.append((str(client.id), "DA Qs Done", "FALSE"))
-            if eval_done is True:
-                sync_updates.append((str(client.id), "EVAL Qs Done", "TRUE"))
-            elif eval_done is False:
-                sync_updates.append((str(client.id), "EVAL Qs Done", "FALSE"))
-            if da_sent is True:
-                sync_updates.append((str(client.id), "DA Qs Sent", "TRUE"))
-            elif da_sent is False:
-                sync_updates.append((str(client.id), "DA Qs Sent", "FALSE"))
-            if eval_sent is True:
-                sync_updates.append((str(client.id), "EVAL Qs Sent", "TRUE"))
-            elif eval_sent is False:
-                sync_updates.append((str(client.id), "EVAL Qs Sent", "FALSE"))
-        batch_update_punch_list(config, sync_updates)
-        logger.info(f"Updated {len(sync_updates)} cell(s) on the punch list")
-        return
-
-    if debug_batteries:
-        services, config = load_config()
-        rules = get_questionnaire_rules(config)
-        eval_dates = get_most_recent_eval_appointment_dates(config)
-        clients_raw, _ = get_previous_clients(config, failed=False)
-        clients_with_qs = validate_questionnaires(clients_raw)
+        if sync_batteries:
+            logger.info(f"Syncing battery columns for {len(clients_with_qs)} clients")
+            sync_updates = battery_updates(clients_with_qs.values(), rules, eval_dates)
+            batch_update_punch_list(config, sync_updates)
+            logger.info(f"Updated {len(sync_updates)} cell(s) on the punch list")
+            return
         logger.info(
             f"Analyzing battery state for {len(clients_with_qs)} clients (verbose)"
         )
-        sync_preview: list[tuple[str, str, str]] = []
-        for client in clients_with_qs.values():
-            eval_date = eval_dates.get(client.id)
-            da_done, eval_done = check_battery_completeness(
-                client, rules, verbose=True, most_recent_eval_date=eval_date
-            )
-            da_sent, eval_sent = check_battery_sent(
-                client, rules, verbose=True, most_recent_eval_date=eval_date
-            )
-            if da_done is True:
-                sync_preview.append((str(client.id), "DA Qs Done", "TRUE"))
-            elif da_done is False:
-                sync_preview.append((str(client.id), "DA Qs Done", "FALSE"))
-            if eval_done is True:
-                sync_preview.append((str(client.id), "EVAL Qs Done", "TRUE"))
-            elif eval_done is False:
-                sync_preview.append((str(client.id), "EVAL Qs Done", "FALSE"))
-            if da_sent is True:
-                sync_preview.append((str(client.id), "DA Qs Sent", "TRUE"))
-            elif da_sent is False:
-                sync_preview.append((str(client.id), "DA Qs Sent", "FALSE"))
-            if eval_sent is True:
-                sync_preview.append((str(client.id), "EVAL Qs Sent", "TRUE"))
-            elif eval_sent is False:
-                sync_preview.append((str(client.id), "EVAL Qs Sent", "FALSE"))
+        sync_preview = battery_updates(
+            clients_with_qs.values(), rules, eval_dates, verbose=True
+        )
         logger.info(
-            f"Punch list sync preview — {len(sync_preview)} cell(s) would change:"
+            f"Punch list sync preview: {len(sync_preview)} cell(s) would change:"
         )
         for cid, col, val in sync_preview:
             logger.info(f"  client {cid}: {col} = {val}")
@@ -692,7 +779,7 @@ def main(
     services, config = load_config()
 
     # qreceive is cron-run multiple times a day, but texts/admin emails should
-    # only go out once daily — the 1pm business-local run is the designated
+    # only go out once daily; the 1pm business-local run is the designated
     # send window. Referral messages instead go out Monday-Thursday at 10am
     # business-local. Other runs still check/update status, just without
     # notifying anyone.
@@ -709,14 +796,14 @@ def main(
         )
     if not is_send_time and not force_send and not dry_run:
         logger.info(
-            f"Current hour is {start_hour} — texts will not be sent outside the 1pm window. Use --force-send to override."
+            f"Current hour is {start_hour}; texts will not be sent outside the 1pm window. Use --force-send to override."
         )
     if not is_referral_send_time and not force_send and not dry_run:
         logger.info(
-            "Not a Monday-Thursday 10am run — referral messages will not be sent. Use --force-send to override."
+            "Not a Monday-Thursday 10am run; referral messages will not be sent. Use --force-send to override."
         )
     if force_send:
-        logger.warning("--force-send active — sending texts regardless of time.")
+        logger.warning("--force-send active: sending texts regardless of time.")
     if skip_failures:
         logger.warning("SKIP FAILURES - failure checks and reminders will be skipped.")
 
@@ -779,8 +866,10 @@ def main(
             clients, failed_clients = get_previous_clients(config, failed=True)
             all_clients_raw = dict(clients)
 
+            # (client, Quo message id, kind) per text sent, checked for delivery
+            # at the end of the run. Kind is a DELIVERY_LABELS key.
             messages_sent: list[
-                tuple[FailedClientFromDB | ClientWithQuestionnaires, str, str | None]
+                tuple[ClientFromDB | ClientWithQuestionnaires, str, str]
             ] = []
             numbers_sent: list[str] = []
             # Failure reminders due this run, by (phone number, reason), so clients
@@ -864,7 +953,7 @@ def main(
                                 client.id,
                                 reason,
                                 reminded=reminded_count + 1,
-                                last_reminded=date.today(),
+                                last_reminded=now_business().date(),
                             )
 
                         elif reminded_count < 3 and should_send_reminder(
@@ -989,14 +1078,10 @@ def main(
                                 )
                                 if replies:
                                     logger.info(
-                                        f"{client.fullName} has replied since our last reminder — skipping final reminder, setting questionnaires to RESPONDED"
+                                        f"{client.fullName} has replied since our last reminder; skipping final reminder, setting questionnaires to RESPONDED"
                                     )
                                     for q in client.questionnaires:
-                                        if q["status"] in (
-                                            "PENDING",
-                                            "POSTDA_PENDING",
-                                            "POSTEVAL_PENDING",
-                                        ):
+                                        if q["status"] in PENDING_STATUSES:
                                             q["status"] = "RESPONDED"
                                     if not dry_run:
                                         update_questionnaires_in_db(config, [client])
@@ -1031,7 +1116,7 @@ def main(
                             )
                     elif client in email_info["completed"]:
                         logger.info(
-                            f"{client.fullName} completed all questionnaires — punchlist will be synced at end of run"
+                            f"{client.fullName} completed all questionnaires; punchlist will be synced at end of run"
                         )
                 set_log_client(None)
 
@@ -1050,6 +1135,8 @@ def main(
                     groups.setdefault(key, []).append(entry)
 
                 for group in groups.values():
+                    if out_of_credits(email_info):
+                        break
                     client, most_recent_q, override_message = group[0]
                     others = [c for c, _, _ in group[1:]]
                     names = " and ".join(c.fullName for c, _, _ in group)
@@ -1092,43 +1179,27 @@ def main(
                             f"[DRY RUN] Would text {names} ({phone_number}):\n{message}"
                         )
                         continue
-                    try:
-                        attempt_text = quo.send_text(
-                            message, phone_number, mark_done=True
-                        )
-                    except InvalidPhoneNumberError as e:
-                        for c, _, _ in group:
-                            logger.error(f"Invalid phone number for {c.fullName}: {e}")
-                            email_info["failed"].append(
-                                (c, f"Invalid phone number: {phone_number}")
-                            )
-                        continue
-                    except NotEnoughCreditsError:
-                        logger.critical(
-                            "Aborting all further message sends due to insufficient credits."
-                        )
-                        email_info["errors"].append(
-                            "Quo API needs more credits to send messages."
-                        )
-                        break
-
-                    if not attempt_text or "id" not in attempt_text:
-                        for c, _, _ in group:
-                            logger.error(f"Failed to send message to {c.fullName}")
-                            email_info["failed"].append(
-                                (c, "Failed to send text request")
-                            )
+                    message_id = text_clients(
+                        quo,
+                        email_info,
+                        numbers_sent,
+                        [c for c, _, _ in group],
+                        message,
+                        phone_number=phone_number,
+                    )
+                    if message_id is None:
                         continue
 
-                    numbers_sent.append(phone_number)
                     for c, q, override in group:
                         set_log_client(c.id)
-                        messages_sent.append((c, attempt_text["id"], None))
+                        messages_sent.append((c, message_id, "reminder"))
                         try:
+                            # Logged before marking reminded: it records the
+                            # stage this text was sent for.
                             log_questionnaire_msg(
                                 config,
                                 c.id,
-                                attempt_text["id"],
+                                message_id,
                                 is_failure_reminder=False,
                                 reminder_index=q["reminded"],
                                 variant=resolve_reminder_variant(c),
@@ -1136,12 +1207,13 @@ def main(
                             )
                         except Exception as log_err:
                             logger.error(f"Failed to log automated message: {log_err}")
-                else:
-                    continue
-                break
+                        # Quo accepted the text, so it counts as sent whether or
+                        # not delivery is confirmed. Recording it only on
+                        # confirmed delivery re-sends the same reminder every run
+                        # for a number whose delivery status never settles.
+                        mark_questionnaires_reminded(c)
+                        update_questionnaires_in_db(config, [c])
             set_log_client(None)
-
-            referral_messages_sent: list[tuple[ClientFromDB, str, bool]] = []
 
             if send_referral_texts or dry_run:
                 # Look back far enough to cover weekends and any missed runs.
@@ -1170,13 +1242,15 @@ def main(
                     f"Found {len(new_clients)} new client(s) to send referral message"
                 )
                 for client in new_clients:
+                    if out_of_credits(email_info):
+                        break
                     set_log_client(client.id)
                     if not client.phoneNumber:
                         logger.warning(
                             f"{client.fullName} is a new client but has no phone number"
                         )
                         email_info["failed"].append(
-                            (client, "New referral — no phone number")
+                            (client, "New referral: no phone number")
                         )
                         continue
                     if client.phoneNumber in recent_referral_phones:
@@ -1205,85 +1279,54 @@ def main(
                         config, client, has_matched_evaluator
                     )
                     if send_referral_texts:
-                        try:
-                            attempt_text = quo.send_text(
-                                referral_msg,
-                                client.phoneNumber,
-                                user_blame=(
-                                    quo.private_pay_referral_user
-                                    if is_private_pay_outreach
-                                    else quo.referral_user
-                                ),
-                                mark_done=True,
-                            )
-                            if attempt_text and "id" in attempt_text:
-                                numbers_sent.append(client.phoneNumber)
-                                # Log at send time, not after the delivery
-                                # check, so a slow or failed check can't cause
-                                # the same client to be texted again tomorrow.
-                                try:
-                                    log_referral_msg(
-                                        config,
-                                        client.id,
-                                        attempt_text["id"],
-                                        is_private_pay_outreach=is_private_pay_outreach,
-                                    )
-                                except Exception as log_err:
-                                    logger.error(
-                                        f"Failed to log referral msg for {client.fullName}: {log_err}"
-                                    )
-                                referral_messages_sent.append(
-                                    (
-                                        client,
-                                        attempt_text["id"],
-                                        is_private_pay_outreach,
-                                    )
+                        message_id = text_clients(
+                            quo,
+                            email_info,
+                            numbers_sent,
+                            [client],
+                            referral_msg,
+                            phone_number=client.phoneNumber,
+                            what="referral msg",
+                            label="New referral",
+                            user_blame=(
+                                quo.private_pay_referral_user
+                                if is_private_pay_outreach
+                                else quo.referral_user
+                            ),
+                        )
+                        if message_id is not None:
+                            # Log at send time, not after the delivery check, so
+                            # a slow or failed check can't cause the same client
+                            # to be texted again tomorrow.
+                            try:
+                                log_referral_msg(
+                                    config,
+                                    client.id,
+                                    message_id,
+                                    is_private_pay_outreach=is_private_pay_outreach,
                                 )
-                            else:
+                            except Exception as log_err:
                                 logger.error(
-                                    f"Failed to send referral msg to {client.fullName}"
+                                    f"Failed to log referral msg for {client.fullName}: {log_err}"
                                 )
-                                email_info["failed"].append(
-                                    (
-                                        client,
-                                        "New referral — failed to send text request",
-                                    )
-                                )
-                        except InvalidPhoneNumberError as e:
-                            logger.error(
-                                f"Invalid phone number for {client.fullName}: {e}"
-                            )
-                            email_info["failed"].append(
-                                (
-                                    client,
-                                    f"New referral — invalid phone number: {client.phoneNumber}",
-                                )
-                            )
-                        except NotEnoughCreditsError:
-                            logger.critical(
-                                "Aborting referral messages due to insufficient credits."
-                            )
-                            email_info["errors"].append(
-                                "Quo API needs more credits to send messages."
-                            )
-                            break
+                            messages_sent.append((client, message_id, "referral"))
                     elif dry_run:
                         logger.info(
                             f"[DRY RUN] Would send referral msg to {client.fullName} ({client.phoneNumber}):\n{referral_msg}"
                         )
                 set_log_client(None)
 
-            forms_messages_sent: list[tuple[ClientFromDB, str]] = []
-
             if send_referral_texts or dry_run:
                 for client in get_clients_to_text_about_charter_school_forms(config):
+                    if out_of_credits(email_info):
+                        break
                     set_log_client(client.id)
                     if not client.phoneNumber:
                         logger.warning(
                             f"{client.fullName} was assigned charter-school forms but has no phone number"
                         )
                         email_info["failed"].append(
-                            (client, "Charter-school forms — no phone number")
+                            (client, "Charter-school forms: no phone number")
                         )
                         continue
                     if client.phoneNumber in numbers_sent:
@@ -1296,192 +1339,27 @@ def main(
                             f"[DRY RUN] Would send charter-school forms msg to {client.fullName} ({client.phoneNumber}):\n{CHARTER_SCHOOL_FORMS_MESSAGE}"
                         )
                         continue
-                    try:
-                        attempt_text = quo.send_text(
-                            CHARTER_SCHOOL_FORMS_MESSAGE,
-                            client.phoneNumber,
-                            user_blame=quo.referral_user,
-                            mark_done=True,
-                        )
-                        if attempt_text and "id" in attempt_text:
-                            numbers_sent.append(client.phoneNumber)
-                            forms_messages_sent.append((client, attempt_text["id"]))
-                        else:
-                            logger.error(
-                                f"Failed to send charter-school forms msg to {client.fullName}"
-                            )
-                            email_info["failed"].append(
-                                (client, "Charter-school forms — failed to send text")
-                            )
-                    except InvalidPhoneNumberError as e:
-                        logger.error(f"Invalid phone number for {client.fullName}: {e}")
-                        email_info["failed"].append(
-                            (
-                                client,
-                                f"Charter-school forms — invalid phone number: {client.phoneNumber}",
-                            )
-                        )
-                    except NotEnoughCreditsError:
-                        logger.critical(
-                            "Aborting charter-school forms messages due to insufficient credits."
-                        )
-                        email_info["errors"].append(
-                            "Quo API needs more credits to send messages."
-                        )
-                        break
+                    message_id = text_clients(
+                        quo,
+                        email_info,
+                        numbers_sent,
+                        [client],
+                        CHARTER_SCHOOL_FORMS_MESSAGE,
+                        phone_number=client.phoneNumber,
+                        what="charter-school forms msg",
+                        label="Charter-school forms",
+                        user_blame=quo.referral_user,
+                    )
+                    if message_id is not None:
+                        messages_sent.append((client, message_id, "forms"))
                 set_log_client(None)
 
-            logger.info(f"Starting status check for {len(messages_sent)} messages.")
-
-            clients_to_update_db = []
-
-            for client, message_id, failure_reason in messages_sent:
-                set_log_client(client.id)
-                # Quo accepted the message, so the reminder counts as sent whether
-                # or not delivery is confirmed. Recording it only on confirmed
-                # delivery re-sends the same reminder every run for a number whose
-                # delivery status never settles. Delivery problems are reported to
-                # staff instead.
-                if failure_reason is not None and isinstance(
-                    client, FailedClientFromDB
-                ):
-                    failure_to_update = next(
-                        (
-                            f
-                            for f in client.failure
-                            if f.get("reason") == failure_reason
-                        ),
-                        None,
-                    )
-                    if failure_to_update:
-                        clients_to_update_db.append(
-                            (
-                                client.id,
-                                failure_reason,
-                                failure_to_update["reminded"] + 1,
-                                date.today(),
-                            )
-                        )
-                    else:
-                        logger.error(
-                            f"Sent message for unknown failure reason '{failure_reason}' for {client.fullName}"
-                        )
-                elif isinstance(client, ClientWithQuestionnaires):
-                    mark_questionnaires_reminded(client)
-                    clients_to_update_db.append(client)
-
-                try:
-                    if quo.check_text_delivered(message_id):
-                        logger.success(
-                            f"Successfully delivered message to {client.fullName} ({message_id})"
-                        )
-                    else:
-                        logger.error(
-                            f"Failed to deliver message to {client.fullName} ({message_id})"
-                        )
-                        email_info["failed"].append(
-                            (client, "Did not deliver within timeout")
-                        )
-                except Exception as e:
-                    logger.error(
-                        f"Error checking message status for {client.fullName} ({message_id}): {e}"
-                    )
-                    email_info["errors"].append(
-                        f"Error checking message status for {client.fullName}: {e}"
-                    )
-            set_log_client(None)
-
-            for client in clients_to_update_db:
-                if isinstance(client, ClientWithQuestionnaires):
-                    update_questionnaires_in_db(config, [client])
-                else:
-                    client_id, reason, reminded, last_reminded = client
-                    update_failure_in_db(
-                        config,
-                        client_id,
-                        reason,
-                        reminded=reminded,
-                        last_reminded=last_reminded,
-                    )
-
-            logger.info(
-                f"Starting status check for {len(referral_messages_sent)} referral message(s)."
-            )
-            for client, message_id, _ in referral_messages_sent:
-                set_log_client(client.id)
-                try:
-                    delivered = quo.check_text_delivered(message_id)
-                    if delivered:
-                        logger.success(
-                            f"Delivered referral msg to {client.fullName} ({message_id})"
-                        )
-                    else:
-                        logger.error(
-                            f"Failed to deliver referral msg to {client.fullName} ({message_id})"
-                        )
-                        email_info["failed"].append(
-                            (client, "New referral — did not deliver within timeout")
-                        )
-                except Exception as e:
-                    logger.error(
-                        f"Error checking referral msg status for {client.fullName} ({message_id}): {e}"
-                    )
-            set_log_client(None)
-
-            for client, message_id in forms_messages_sent:
-                set_log_client(client.id)
-                try:
-                    if quo.check_text_delivered(message_id):
-                        logger.success(
-                            f"Delivered charter-school forms msg to {client.fullName} ({message_id})"
-                        )
-                        log_charter_school_forms_texted(config, client.id, message_id)
-                    else:
-                        logger.error(
-                            f"Failed to deliver charter-school forms msg to {client.fullName} ({message_id})"
-                        )
-                        email_info["failed"].append(
-                            (
-                                client,
-                                "Charter-school forms — did not deliver within timeout",
-                            )
-                        )
-                except Exception as e:
-                    logger.error(
-                        f"Error checking charter-school forms msg for {client.fullName} ({message_id}): {e}"
-                    )
-            set_log_client(None)
+            report_deliveries(config, quo, messages_sent, email_info)
 
             logger.info("Syncing punchlist Qs Done and Qs Sent columns with DB state")
-            sync_updates: list[tuple[str, str, str]] = []
-            for client in all_clients_with_qs.values():
-                eval_date = eval_dates.get(client.id)
-                da_done, eval_done = check_battery_completeness(
-                    client, rules, verbose=dry_run, most_recent_eval_date=eval_date
-                )
-                da_sent, eval_sent = check_battery_sent(
-                    client, rules, verbose=dry_run, most_recent_eval_date=eval_date
-                )
-
-                if da_done is True:
-                    sync_updates.append((str(client.id), "DA Qs Done", "TRUE"))
-                elif da_done is False:
-                    sync_updates.append((str(client.id), "DA Qs Done", "FALSE"))
-
-                if eval_done is True:
-                    sync_updates.append((str(client.id), "EVAL Qs Done", "TRUE"))
-                elif eval_done is False:
-                    sync_updates.append((str(client.id), "EVAL Qs Done", "FALSE"))
-
-                if da_sent is True:
-                    sync_updates.append((str(client.id), "DA Qs Sent", "TRUE"))
-                elif da_sent is False:
-                    sync_updates.append((str(client.id), "DA Qs Sent", "FALSE"))
-
-                if eval_sent is True:
-                    sync_updates.append((str(client.id), "EVAL Qs Sent", "TRUE"))
-                elif eval_sent is False:
-                    sync_updates.append((str(client.id), "EVAL Qs Sent", "FALSE"))
+            sync_updates = battery_updates(
+                all_clients_with_qs.values(), rules, eval_dates, verbose=dry_run
+            )
 
             if not dry_run:
                 batch_update_punch_list(config, sync_updates)

@@ -29,6 +29,7 @@ from utils.database import (
     update_failure_in_db,
 )
 from utils.google import (
+    drive_query_string,
     google_authenticate,
     move_file_in_drive,
     send_gmail,
@@ -194,6 +195,7 @@ def download_consent_forms(
     receiving_stream, receiving_filename, receiving_school, receiving_drive_file = (
         save_document_as_pdf(
             driver,
+            service,
             receiving_link,
             client,
             config,
@@ -204,6 +206,7 @@ def download_consent_forms(
     sending_stream, sending_filename, sending_school, sending_drive_file = (
         save_document_as_pdf(
             driver,
+            service,
             sending_link,
             client,
             config,
@@ -326,6 +329,7 @@ def download_consent_forms(
 
 def upload_pdf_from_driver(
     driver: WebDriver,
+    service,
     filename: str,
     folder_id: str,
     *,
@@ -347,9 +351,6 @@ def upload_pdf_from_driver(
         logger.info(f"[DRY RUN] Would upload {filename} to Drive folder {folder_id}")
         return pdf_stream, filename, school, {}
 
-    creds = google_authenticate()
-
-    service = build("drive", "v3", credentials=creds)
     file_metadata = {
         "name": filename,
         "parents": [folder_id],
@@ -417,6 +418,7 @@ def extract_school_name(pdf_stream: io.BytesIO, is_charter: bool = False) -> str
 
 def save_document_as_pdf(
     driver: WebDriver,
+    service,
     link_text: str,
     client: ClientFromDB,
     config: Config,
@@ -458,6 +460,7 @@ def save_document_as_pdf(
         logger.info(f"Saving {filename}...")
         stream, stream_name, school, drive_file = upload_pdf_from_driver(
             driver,
+            service,
             filename,
             config.records_folder_id,
             is_charter=is_charter,
@@ -481,7 +484,7 @@ def save_document_as_pdf(
 
 def file_exists(service, filename, folder_id):
     """Helper function to check if a file exists in Drive."""
-    query = f"name = '{filename.replace("'", "\\'")}' and '{folder_id}' in parents and trashed = false"
+    query = f"name = '{drive_query_string(filename)}' and '{folder_id}' in parents and trashed = false"
     results = (
         service.files()
         .list(q=query, spaces="drive", fields="files(id, name)", pageSize=1)
@@ -565,7 +568,7 @@ def main(
         logger.info(
             "Result: NOT ready for records (see FAIL lines above)"
             if blocked
-            else "Result: ready — client would be picked up by a records-request run"
+            else "Result: ready (client would be picked up by a records-request run)"
         )
         return
 

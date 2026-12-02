@@ -1,6 +1,8 @@
+from datetime import UTC, date, datetime
 from types import SimpleNamespace
 
 import pytest
+from driftwood_common.quo_client import QuoClient
 
 from utils.quo import Quo
 
@@ -42,3 +44,36 @@ class TestQuoSetup:
         assert quo.default_user == "US_ANDREW"
         assert quo.referral_user == "US_JORDAN"
         assert quo.private_pay_referral_user is None
+
+
+class TestHistoryCache:
+    PHONE = "(555) 123-4567"
+
+    def test_reuses_history_until_that_phone_is_texted(
+        self, config_factory, monkeypatch
+    ):
+        quo, _ = make_quo(config_factory)
+        old = ({"text": "old"}, datetime(2026, 1, 1, 15, tzinfo=UTC))
+        new = ({"text": "new"}, datetime(2026, 1, 5, 15, tzinfo=UTC))
+        fetches = []
+
+        def fake_get_messages(_self, _phone, _direction, since):
+            fetches.append(since)
+            return [new, old]
+
+        monkeypatch.setattr(QuoClient, "_get_messages", fake_get_messages)
+        monkeypatch.setattr(QuoClient, "send_text", lambda *_a, **_k: {"id": "m"})
+
+        assert quo.get_sent_texts(self.PHONE, since=date(2025, 12, 1)) == [
+            ("new", new[1]),
+            ("old", old[1]),
+        ]
+        # A later window for the same phone is trimmed from the cached fetch.
+        assert quo.get_sent_texts(self.PHONE, since=date(2026, 1, 3)) == [
+            ("new", new[1])
+        ]
+        assert len(fetches) == 1
+
+        quo.send_text("hi", "+15551234567")
+        quo.get_sent_texts(self.PHONE, since=date(2026, 1, 3))
+        assert len(fetches) == 2

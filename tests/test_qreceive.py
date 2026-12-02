@@ -11,6 +11,7 @@ from qreceive import (
     build_failure_message,
     mark_questionnaires_reminded,
     reconcile_reminders_from_history,
+    report_deliveries,
     send_failure_reminders,
     sent_reminder_recently,
     should_send_reminder,
@@ -389,7 +390,7 @@ class TestSendFailureReminders:
         return [(make_failed_client(1), 0), (make_failed_client(2), 1)]
 
     def test_siblings_get_one_merged_text(self, config_factory, quo, mocks):
-        _, _, log_msg = mocks
+        _, update, log_msg = mocks
         state = self.run(config_factory, quo, self.two_clients())
 
         quo.send_text.assert_called_once()
@@ -397,6 +398,10 @@ class TestSendFailureReminders:
         assert [c.id for c, _, _ in state["messages_sent"]] == [1, 2]
         assert log_msg.call_count == 2
         assert state["numbers_sent"] == [self.PHONE]
+        # Reminder counts are written at send time, each from its own count.
+        assert [
+            (call.args[1], call.kwargs["reminded"]) for call in update.call_args_list
+        ] == [(1, 1), (2, 2)]
 
     def test_failed_invite_drops_client_and_rebuilds_text(
         self, config_factory, quo, mocks
@@ -476,3 +481,29 @@ class TestSendFailureReminders:
         assert [c.id for c, _ in state["email_info"]["failed"]] == [1, 2]
         assert state["messages_sent"] == []
         assert state["numbers_sent"] == []
+
+
+class TestReportDeliveries:
+    def test_shared_text_is_polled_once_and_fails_every_sibling(self, config_factory):
+        quo = MagicMock()
+        quo.check_text_delivered.side_effect = lambda message_id: message_id != "shared"
+        email_info = make_empty_email_info()
+        siblings = [make_failed_client(1), make_failed_client(2)]
+        other = make_failed_client(3)
+
+        report_deliveries(
+            config_factory(),
+            quo,
+            [
+                (siblings[0], "shared", "reminder"),
+                (siblings[1], "shared", "reminder"),
+                (other, "solo", "reminder"),
+            ],
+            email_info,
+        )
+
+        assert sorted(c.args[0] for c in quo.check_text_delivered.call_args_list) == [
+            "shared",
+            "solo",
+        ]
+        assert [c.id for c, _ in email_info["failed"]] == [1, 2]

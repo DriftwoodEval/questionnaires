@@ -26,6 +26,9 @@ from selenium.webdriver.support.ui import WebDriverWait
 from urllib3.exceptions import MaxRetryError
 from urllib3.exceptions import TimeoutError as Urllib3TimeoutError
 
+# Grace period for raw driver.find_element(s) calls while a page loads.
+IMPLICIT_WAIT_SECONDS = 5
+
 
 def initialize_selenium() -> WebDriver:
     """Initialize a Selenium WebDriver with the given options.
@@ -74,7 +77,7 @@ def initialize_selenium() -> WebDriver:
         popen_kw={"start_new_session": True},
     )
     driver = webdriver.Chrome(options=chrome_options, service=service)
-    driver.implicitly_wait(5)
+    driver.implicitly_wait(IMPLICIT_WAIT_SECONDS)
     # Selenium's HTTP connection to chromedriver has no socket timeout by
     # default. page_load_timeout below only covers commands chromedriver
     # itself recognizes as a navigation; some hangs (e.g. a click that
@@ -153,7 +156,10 @@ def find_element(
     condition=ec.presence_of_element_located,
 ) -> WebElement:
     """Find a web element using an explicit wait."""
+    # WebDriverWait does the waiting here. Left on, the implicit wait stacks
+    # on every poll, so a missing element costs ~5.5s even at timeout=2.
     try:
+        driver.implicitly_wait(0)
         # is_displayed()/is_enabled() checks (used by conditions like
         # element_to_be_clickable) run a Selenium-injected JS atom that can
         # transiently error with "this.each is not a function" while a
@@ -184,6 +190,10 @@ def find_element(
             f"Chromedriver command timed out waiting for element with {by}='{locator}'."
         )
         raise TimeoutException(str(e)) from e
+    finally:
+        # A hung chromedriver fails here too; don't mask the TimeoutException.
+        with contextlib.suppress(MaxRetryError, Urllib3TimeoutError):
+            driver.implicitly_wait(IMPLICIT_WAIT_SECONDS)
 
 
 def find_element_exists(

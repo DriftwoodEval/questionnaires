@@ -3,6 +3,7 @@ from typing import cast
 
 import loguru
 import pytest
+from driftwood_common.timezone import now_business
 
 from utils.custom_types import Config
 from utils.misc import (
@@ -89,7 +90,8 @@ class TestCheckDistance:
         ],
     )
     def test_check_distance(self, offset_days, expected):
-        assert check_distance(date.today() - timedelta(days=offset_days)) == expected
+        today = now_business().date()
+        assert check_distance(today - timedelta(days=offset_days)) == expected
 
 
 def make_record(message: str) -> "loguru.Record":

@@ -19,10 +19,10 @@ from utils.custom_types import Appointment, Config, Services
 from utils.database import (
     get_all_evaluators_info,
     get_appointments,
-    get_self_report_writer_for_client,
+    get_self_report_writers,
     load_tracked_reports,
     save_new_tracked_reports,
-    update_tracking_writer,
+    update_tracking_writers,
 )
 from utils.google import get_punch_list, upload_file_to_drive
 from utils.kimai import export_timesheets
@@ -181,9 +181,13 @@ def get_report_clients(
         # Auto-fill writer from most recent 96136 evaluator when punchlist is blank
         # and that evaluator has writesOwnReports enabled.
         unassigned_mask = result["Initials"].isna() | (result["Initials"] == "")
+        self_writers = get_self_report_writers(
+            config,
+            [int(cid) for cid in result.loc[unassigned_mask, "Client ID"]],  # type: ignore[arg-type]
+        )
         for idx in result[unassigned_mask].index:
             client_id = int(result.loc[idx, "Client ID"])  # type: ignore[arg-type]
-            writer = get_self_report_writer_for_client(config, client_id)
+            writer = self_writers.get(client_id)
             if writer:
                 result.loc[idx, "Writer Name"] = writer
                 logger.info(
@@ -282,29 +286,20 @@ def get_report_clients(
             )
             return None, config
 
-        # Save any newly added clients and update writer emails
-        newly_added = [
-            int(cid)
-            for cid in result["Client ID"]
-            if str(cid) not in tracked_reports  # type: ignore[arg-type]
-        ]
+        writer_emails = {}
+        for _, row in result.iterrows():
+            writer_name = row["Writer Name"]
+            writer_email = config.piecework.payroll_emails.get(writer_name)
+            if writer_email:
+                writer_emails[int(row["Client ID"])] = str(writer_email)  # type: ignore[arg-type]
+            else:
+                logger.warning(f"No payroll email found for writer: {writer_name}")
         if dev_mode:
             logger.info(
-                f"Dev mode: skipping DB tracking writes for {len(newly_added)} "
-                "new client(s) and writer email updates"
+                f"Dev mode: skipping {len(writer_emails)} writer email update(s)"
             )
         else:
-            save_new_tracked_reports(config, newly_added, today_str)
-
-            for _, row in result.iterrows():
-                writer_name = row["Writer Name"]
-                writer_email = config.piecework.payroll_emails.get(writer_name)
-                if writer_email:
-                    update_tracking_writer(
-                        config, int(row["Client ID"]), str(writer_email)
-                    )  # type: ignore[arg-type]
-                else:
-                    logger.warning(f"No payroll email found for writer: {writer_name}")
+            update_tracking_writers(config, writer_emails)
 
         result = result.drop(columns=["Initials", "Assigned To"])
         logger.debug(result)
@@ -349,6 +344,24 @@ def get_date_range() -> tuple[date, date] | None:
     return None
 
 
+def _worker_and_type(
+    appointment: Appointment, evaluators: dict[int, dict]
+) -> tuple[str, str]:
+    """Return the evaluator name and piecework type for an appointment that has
+    an NPI and daEval. An ADHD DA is paid as its own ADHDDA type."""
+    npi = appointment.get("evaluatorNpi")
+    evaluator_info = evaluators.get(npi)  # type: ignore[arg-type]
+    evaluator_name = (
+        str(evaluator_info["providerName"])
+        if evaluator_info and evaluator_info.get("providerName")
+        else f"Unknown Evaluator (NPI: {npi})"
+    )
+    da_eval = appointment.get("daEval")
+    if da_eval == "DA" and appointment.get("asdAdhd") == "ADHD":
+        return evaluator_name, "ADHDDA"
+    return evaluator_name, str(da_eval)
+
+
 def get_work_counts(
     appointments: list[Appointment],
     evaluators: dict[int, dict],
@@ -374,20 +387,8 @@ def get_work_counts(
             )
             continue
 
-        evaluator_info = evaluators.get(npi)
-        evaluator_name = (
-            evaluator_info.get("providerName")
-            if evaluator_info and evaluator_info.get("providerName")
-            else f"Unknown Evaluator (NPI: {npi})"
-        )
-
-        worker_names[npi] = str(evaluator_name)
-
-        asd_adhd = appointment.get("asdAdhd")
-        if da_eval == "DA" and asd_adhd == "ADHD":
-            counts[npi]["ADHDDA"] += 1
-        else:
-            counts[npi][str(da_eval)] += 1
+        worker_names[npi], app_type = _worker_and_type(appointment, evaluators)
+        counts[npi][app_type] += 1
 
     if report_clients is not None and not report_clients.empty:
         for _, row in report_clients.iterrows():
@@ -486,30 +487,19 @@ def prepare_detail_data(
     appointments: list[Appointment],
     evaluators: dict[int, dict],
     report_clients: pd.DataFrame | None,
-) -> dict[str, list[dict[str, Any]]]:
-    """Prepares detail data, returning a dictionary mapping worker names to their detail rows."""
+) -> tuple[dict[str, list[dict[str, Any]]], list[dict[str, Any]]]:
+    """Prepares detail data.
+
+    Returns a dict mapping worker names to their detail rows, and all rows combined.
+    """
     worker_details: dict[str, list[dict[str, Any]]] = defaultdict(list)
 
     for appointment in appointments:
         if appointment.get("cancelled"):
             continue
 
-        npi = appointment.get("evaluatorNpi")
-        da_eval = appointment.get("daEval")
-
-        if npi and da_eval:
-            evaluator_info = evaluators.get(npi)
-            evaluator_name = (
-                evaluator_info["providerName"]
-                if evaluator_info and evaluator_info.get("providerName")
-                else f"Unknown Evaluator (NPI: {npi})"
-            )
-
-            asd_adhd = appointment.get("asdAdhd")
-            app_type = str(da_eval)
-            if da_eval == "DA" and asd_adhd == "ADHD":
-                app_type = "ADHDDA"
-
+        if appointment.get("evaluatorNpi") and appointment.get("daEval"):
+            evaluator_name, app_type = _worker_and_type(appointment, evaluators)
             row = {
                 "WORKER": evaluator_name,
                 "CLIENT": appointment.get("clientName", "N/A"),
@@ -542,9 +532,7 @@ def prepare_detail_data(
         worker_details[worker] = sorted_details
         combined_detail_rows.extend(sorted_details)
 
-    worker_details["__COMBINED_DETAIL_DATA__"] = combined_detail_rows
-
-    return worker_details
+    return worker_details, combined_detail_rows
 
 
 def _autofit_columns(sheet) -> None:
@@ -647,7 +635,6 @@ def generate_individual_detail_reports(
 ):
     """Generates a separate Excel file for each worker's detail data."""
     base_output_folder = Path("piecework_output")
-    worker_details.pop("__COMBINED_DETAIL_DATA__", [])
 
     total_workers = len(worker_details)
     for done, (worker_name, detail_data) in enumerate(worker_details.items(), start=1):
@@ -776,9 +763,9 @@ def main(
 
     appointment_counts = get_work_counts(appointments, evaluators, report_clients)
     summary_data = prepare_summary_data(appointment_counts, config)
-    worker_details = prepare_detail_data(appointments, evaluators, report_clients)
-
-    combined_detail_data = worker_details.get("__COMBINED_DETAIL_DATA__", [])
+    worker_details, combined_detail_data = prepare_detail_data(
+        appointments, evaluators, report_clients
+    )
 
     if not summary_data and not combined_detail_data:
         logger.info("No valid appointments found to include in the report.")

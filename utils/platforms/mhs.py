@@ -565,24 +565,41 @@ def check_mhs_completed(
         return False
 
 
-def gen_conners_ec(
+# ASRS runs in its own wizard, so its controls carry this prefix.
+_ASRS_WIZARD = "ctrl__Controls_Product_Custom_ASRS_Wizard_InviteWizardContainer_ascx_"
+
+
+def _gen_mhs_link(
     driver: WebDriver,
     services: Services,
     client: pd.Series,
     accounts_created: dict[str, bool],
+    *,
+    product: str,
+    description: str,
+    rater_type: str,
+    next_id: str = "_btnnext",
+    generate_id: str = "btnGenerateLinks",
+    link_locator: tuple[str, str] = (By.ID, "txtLink"),
+    link_wait: float = 3,
+    after_add_wait: float = 0,
 ) -> tuple[str, dict[str, bool]]:
-    """Generates a Conners EC assessment for the given client and returns the link."""
+    """Generates an MHS email-invitation link for the given client and returns it.
+
+    product is the My Assessments menu entry, description the assessment
+    description (also used to find the invitation if no link shows up).
+    """
     check_and_login_mhs(driver, services)
     logger.info(
-        f"Generating Conners EC for {client['TA First Name']} {client['TA Last Name']}"
+        f"Generating {description} ({rater_type}) for {client['TA First Name']} {client['TA Last Name']}"
     )
     click_element(
         driver, By.XPATH, "//span[contains(normalize-space(text()), 'My Assessments')]"
     )
 
-    logger.debug("Selecting Conners EC")
+    logger.debug(f"Selecting {product}")
     click_element(
-        driver, By.XPATH, "//span[contains(normalize-space(text()), 'Conners EC')]"
+        driver, By.XPATH, f"//span[contains(normalize-space(text()), '{product}')]"
     )
 
     logger.debug("Selecting Email Invitation")
@@ -591,17 +608,17 @@ def gen_conners_ec(
     )
 
     accounts_created["mhs"] = add_client_to_mhs(
-        driver, client, "Conners EC", accounts_created
+        driver, client, product, accounts_created
     )
+    if after_add_wait:
+        sleep(after_add_wait)
 
     logger.debug("Selecting assessment description")
-    _select_description(driver, "Conners EC")
+    _select_description(driver, description)
 
     logger.debug("Selecting rater type")
     rater_type_element = find_element(driver, By.ID, "ddl_RaterType")
-
-    logger.debug("Selecting Parent")
-    _select_and_wait_for_postback(driver, rater_type_element, "Parent")
+    _select_and_wait_for_postback(driver, rater_type_element, rater_type)
 
     logger.debug("Selecting language")
     language_element = find_element(driver, By.ID, "ddl_Language")
@@ -611,18 +628,22 @@ def gen_conners_ec(
     else:
         language_select.select_by_visible_text("Spanish")
 
-    logger.debug("Entering rater name")
-    if client["Language"] != "Spanish":
-        find_element(driver, By.ID, "txtRaterName").send_keys("Parent/Caregiver")
-    else:
-        find_element(driver, By.ID, "txtRaterName").send_keys("Madre/Padre/Cuidador")
+    # Self-reports have no rater name field.
+    if rater_type == "Parent":
+        logger.debug("Entering rater name")
+        if client["Language"] != "Spanish":
+            find_element(driver, By.ID, "txtRaterName").send_keys("Parent/Caregiver")
+        else:
+            find_element(driver, By.ID, "txtRaterName").send_keys(
+                "Madre/Padre/Cuidador"
+            )
 
     logger.debug("Selecting next")
-    click_element(driver, By.ID, "_btnnext")
+    click_element(driver, By.ID, next_id)
 
-    logger.debug("Selecting generate link")
+    logger.debug("Generating link")
     try:
-        click_element(driver, By.ID, "btnGenerateLinks")
+        click_element(driver, By.ID, generate_id)
     except (NoSuchElementException, TimeoutException):
         logger.error(
             "Failed to automatically click 'Generate Links'. "
@@ -631,19 +652,37 @@ def gen_conners_ec(
         input(
             "Press Enter once you have clicked 'Generate Links' and the link is visible..."
         )
-    sleep(3)
+    sleep(link_wait)
 
     logger.debug("Getting link")
-    link = find_element(driver, By.ID, "txtLink").get_attribute("value")
+    link = find_element(driver, *link_locator).get_attribute("value")
     if not link:
         link = _find_link_in_pending_invitations(
-            driver, services, client, "Conners EC", "Parent"
+            driver, services, client, description, rater_type
         )
     if not link:
         raise ValueError("Link is None")
 
     logger.success(f"Returning link {link} and accounts_created {accounts_created}")
     return link, accounts_created
+
+
+def gen_conners_ec(
+    driver: WebDriver,
+    services: Services,
+    client: pd.Series,
+    accounts_created: dict[str, bool],
+) -> tuple[str, dict[str, bool]]:
+    """Generates a Conners EC assessment for the given client and returns the link."""
+    return _gen_mhs_link(
+        driver,
+        services,
+        client,
+        accounts_created,
+        product="Conners EC",
+        description="Conners EC",
+        rater_type="Parent",
+    )
 
 
 def gen_conners_4(
@@ -654,77 +693,39 @@ def gen_conners_4(
     self_report: bool = False,
 ) -> tuple[str, dict[str, bool]]:
     """Generates a Conners 4 (or Conners 4 Self-Report) assessment for the given client and returns the link."""
-    check_and_login_mhs(driver, services)
-    logger.info(
-        f"Generating Conners 4{'Self' if self_report else ''} for {client['TA First Name']} {client['TA Last Name']}"
-    )
-    click_element(
-        driver, By.XPATH, "//span[contains(normalize-space(text()), 'My Assessments')]"
-    )
-
-    logger.debug("Selecting Conners 4")
-    click_element(
-        driver, By.XPATH, "//span[contains(normalize-space(text()), 'Conners 4')]"
+    return _gen_mhs_link(
+        driver,
+        services,
+        client,
+        accounts_created,
+        product="Conners 4",
+        description="Conners 4",
+        rater_type="Self-Report" if self_report else "Parent",
     )
 
-    logger.debug("Selecting Email Invitation")
-    click_element(
-        driver, By.XPATH, "//div[contains(normalize-space(text()), 'Email Invitation')]"
+
+def _gen_asrs(
+    driver: WebDriver,
+    services: Services,
+    client: pd.Series,
+    accounts_created: dict[str, bool],
+    description: str,
+    *,
+    after_add_wait: float = 0,
+) -> tuple[str, dict[str, bool]]:
+    return _gen_mhs_link(
+        driver,
+        services,
+        client,
+        accounts_created,
+        product="ASRS",
+        description=description,
+        rater_type="Parent",
+        next_id=f"{_ASRS_WIZARD}btnNext",
+        generate_id=f"{_ASRS_WIZARD}CreateLink_btnGenerateLinks",
+        link_locator=(By.ID, f"{_ASRS_WIZARD}CreateLink_rptraters_txtLink_0"),
+        after_add_wait=after_add_wait,
     )
-
-    accounts_created["mhs"] = add_client_to_mhs(
-        driver, client, "Conners 4", accounts_created
-    )
-
-    logger.debug("Selecting assessment description")
-    _select_description(driver, "Conners 4")
-
-    logger.debug("Selecting rater type")
-    rater_type_element = find_element(driver, By.ID, "ddl_RaterType")
-    rater_type_text = "Self-Report" if self_report else "Parent"
-    _select_and_wait_for_postback(driver, rater_type_element, rater_type_text)
-
-    language_element = find_element(driver, By.ID, "ddl_Language")
-    language_select = Select(language_element)
-    if client["Language"] != "Spanish":
-        language_select.select_by_visible_text("English")
-    else:
-        language_select.select_by_visible_text("Spanish")
-
-    if not self_report:
-        logger.debug("Entering rater name")
-        if client["Language"] != "Spanish":
-            find_element(driver, By.ID, "txtRaterName").send_keys("Parent/Caregiver")
-        else:
-            find_element(driver, By.ID, "txtRaterName").send_keys(
-                "Madre/Padre/Cuidador"
-            )
-
-    logger.debug("Selecting next")
-    click_element(driver, By.ID, "_btnnext")
-
-    logger.debug("Selecting generate link")
-    try:
-        click_element(driver, By.ID, "btnGenerateLinks")
-    except (NoSuchElementException, TimeoutException):
-        logger.error(
-            "Failed to automatically click 'Generate Links'. "
-            "Please click it manually in the browser."
-        )
-        input(
-            "Press Enter once you have clicked 'Generate Links' and the link is visible..."
-        )
-    sleep(3)
-    link = find_element(driver, By.ID, "txtLink").get_attribute("value")
-    if not link:
-        link = _find_link_in_pending_invitations(
-            driver, services, client, "Conners 4", rater_type_text
-        )
-    if not link:
-        raise ValueError("Link is None")
-
-    logger.success(f"Returning link {link} and accounts_created {accounts_created}")
-    return link, accounts_created
 
 
 def gen_asrs_2_5(
@@ -734,84 +735,7 @@ def gen_asrs_2_5(
     accounts_created: dict[str, bool],
 ) -> tuple[str, dict[str, bool]]:
     """Generates an ASRS 2-5 assessment for the given client and returns the link."""
-    check_and_login_mhs(driver, services)
-    logger.info(
-        f"Generating ASRS (2-5 Years) for {client['TA First Name']} {client['TA Last Name']}"
-    )
-    click_element(
-        driver, By.XPATH, "//span[contains(normalize-space(text()), 'My Assessments')]"
-    )
-
-    logger.debug("Selecting ASRS")
-    click_element(driver, By.XPATH, "//span[contains(normalize-space(text()), 'ASRS')]")
-
-    logger.debug("Selecting Email Invitation")
-    click_element(
-        driver, By.XPATH, "//div[contains(normalize-space(text()), 'Email Invitation')]"
-    )
-
-    accounts_created["mhs"] = add_client_to_mhs(
-        driver, client, "ASRS", accounts_created
-    )
-
-    logger.debug("Selecting assessment description")
-    _select_description(driver, "ASRS (2-5 Years)")
-
-    logger.debug("Selecting rater type")
-    rater_type_element = find_element(driver, By.ID, "ddl_RaterType")
-    _select_and_wait_for_postback(driver, rater_type_element, "Parent")
-
-    logger.debug("Selecting language")
-    language_element = find_element(driver, By.ID, "ddl_Language")
-    language_select = Select(language_element)
-    if client["Language"] != "Spanish":
-        language_select.select_by_visible_text("English")
-    else:
-        language_select.select_by_visible_text("Spanish")
-
-    logger.debug("Entering rater name")
-    if client["Language"] != "Spanish":
-        find_element(driver, By.ID, "txtRaterName").send_keys("Parent/Caregiver")
-    else:
-        find_element(driver, By.ID, "txtRaterName").send_keys("Madre/Padre/Cuidador")
-
-    logger.debug("Selecting next")
-    click_element(
-        driver,
-        By.ID,
-        "ctrl__Controls_Product_Custom_ASRS_Wizard_InviteWizardContainer_ascx_btnNext",
-    )
-
-    logger.debug("Generating link")
-    try:
-        click_element(
-            driver,
-            By.ID,
-            "ctrl__Controls_Product_Custom_ASRS_Wizard_InviteWizardContainer_ascx_CreateLink_btnGenerateLinks",
-        )
-    except (NoSuchElementException, TimeoutException):
-        logger.error(
-            "Failed to automatically click 'Generate Links'. "
-            "Please click it manually in the browser."
-        )
-        input(
-            "Press Enter once you have clicked 'Generate Links' and the link is visible..."
-        )
-    sleep(3)
-    link = find_element(
-        driver,
-        By.ID,
-        "ctrl__Controls_Product_Custom_ASRS_Wizard_InviteWizardContainer_ascx_CreateLink_rptraters_txtLink_0",
-    ).get_attribute("value")
-    if not link:
-        link = _find_link_in_pending_invitations(
-            driver, services, client, "ASRS (2-5 Years)", "Parent"
-        )
-    if not link:
-        raise ValueError("Link is None")
-
-    logger.success(f"Returning link {link} and accounts_created {accounts_created}")
-    return link, accounts_created
+    return _gen_asrs(driver, services, client, accounts_created, "ASRS (2-5 Years)")
 
 
 def gen_asrs_6_18(
@@ -821,85 +745,14 @@ def gen_asrs_6_18(
     accounts_created: dict[str, bool],
 ) -> tuple[str, dict[str, bool]]:
     """Generates an ASRS 6-18 assessment for the given client and returns the link."""
-    check_and_login_mhs(driver, services)
-    logger.info(
-        f"Generating ASRS (6-18 Years) for {client['TA First Name']} {client['TA Last Name']}"
-    )
-    click_element(
-        driver, By.XPATH, "//span[contains(normalize-space(text()), 'My Assessments')]"
-    )
-
-    logger.debug("Selecting ASRS")
-    click_element(driver, By.XPATH, "//span[contains(normalize-space(text()), 'ASRS')]")
-
-    logger.debug("Selecting Email Invitation")
-    click_element(
-        driver, By.XPATH, "//div[contains(normalize-space(text()), 'Email Invitation')]"
-    )
-
-    accounts_created["mhs"] = add_client_to_mhs(
-        driver, client, "ASRS", accounts_created
-    )
-    sleep(1)
-
-    logger.debug("Selecting assessment description")
-    _select_description(driver, "ASRS (6-18 Years)")
-
-    logger.debug("Selecting rater type")
-    rater_type_element = find_element(driver, By.ID, "ddl_RaterType")
-    _select_and_wait_for_postback(driver, rater_type_element, "Parent")
-
-    logger.debug("Selecting language")
-    language_element = find_element(driver, By.ID, "ddl_Language")
-    language_select = Select(language_element)
-    if client["Language"] != "Spanish":
-        language_select.select_by_visible_text("English")
-    else:
-        language_select.select_by_visible_text("Spanish")
-
-    logger.debug("Entering rater name")
-    if client["Language"] != "Spanish":
-        find_element(driver, By.ID, "txtRaterName").send_keys("Parent/Caregiver")
-    else:
-        find_element(driver, By.ID, "txtRaterName").send_keys("Madre/Padre/Cuidador")
-
-    logger.debug("Selecting next")
-    click_element(
+    return _gen_asrs(
         driver,
-        By.ID,
-        "ctrl__Controls_Product_Custom_ASRS_Wizard_InviteWizardContainer_ascx_btnNext",
+        services,
+        client,
+        accounts_created,
+        "ASRS (6-18 Years)",
+        after_add_wait=1,
     )
-
-    logger.debug("Generating link")
-    try:
-        click_element(
-            driver,
-            By.ID,
-            "ctrl__Controls_Product_Custom_ASRS_Wizard_InviteWizardContainer_ascx_CreateLink_btnGenerateLinks",
-        )
-    except (NoSuchElementException, TimeoutException):
-        logger.error(
-            "Failed to automatically click 'Generate Links'. "
-            "Please click it manually in the browser."
-        )
-        input(
-            "Press Enter once you have clicked 'Generate Links' and the link is visible..."
-        )
-    sleep(3)
-    link = find_element(
-        driver,
-        By.ID,
-        "ctrl__Controls_Product_Custom_ASRS_Wizard_InviteWizardContainer_ascx_CreateLink_rptraters_txtLink_0",
-    ).get_attribute("value")
-    if not link:
-        link = _find_link_in_pending_invitations(
-            driver, services, client, "ASRS (6-18 Years)", "Parent"
-        )
-    if not link:
-        raise ValueError("Link is None")
-
-    logger.success(f"Returning link {link} and accounts_created {accounts_created}")
-    return link, accounts_created
 
 
 def gen_caars_2(
@@ -909,69 +762,17 @@ def gen_caars_2(
     accounts_created: dict[str, bool],
 ) -> tuple[str, dict[str, bool]]:
     """Generates a CAARS 2 assessment for the given client and returns the link."""
-    check_and_login_mhs(driver, services)
-    logger.info(
-        f"Generating CAARS 2 for {client['TA First Name']} {client['TA Last Name']}"
-    )
-    click_element(
-        driver, By.XPATH, "//span[contains(normalize-space(text()), 'My Assessments')]"
-    )
-
-    logger.debug("Selecting CAARS 2")
-    click_element(
-        driver, By.XPATH, "//span[contains(normalize-space(text()), 'CAARS 2')]"
-    )
-
-    logger.debug("Selecting Email Invitation")
-    click_element(
-        driver, By.XPATH, "//div[contains(normalize-space(text()), 'Email Invitation')]"
-    )
-
-    accounts_created["mhs"] = add_client_to_mhs(
-        driver, client, "CAARS 2", accounts_created
-    )
-
-    logger.debug("Selecting assessment description")
-    _select_description(driver, "CAARS 2")
-
-    logger.debug("Selecting rater type")
-    rater_type_element = find_element(driver, By.ID, "ddl_RaterType")
-    _select_and_wait_for_postback(driver, rater_type_element, "Self-Report")
-
-    logger.debug("Selecting language")
-    language_element = find_element(driver, By.ID, "ddl_Language")
-    language_select = Select(language_element)
-    if client["Language"] != "Spanish":
-        language_select.select_by_visible_text("English")
-    else:
-        language_select.select_by_visible_text("Spanish")
-
-    logger.debug("Selecting next")
-    click_element(driver, By.ID, "_btnnext")
-
-    logger.debug("Generating link")
-    try:
-        click_element(driver, By.ID, "btnGenerateLinks")
-    except (NoSuchElementException, TimeoutException):
-        logger.error(
-            "Failed to automatically click 'Generate Links'. "
-            "Please click it manually in the browser."
-        )
-        input(
-            "Press Enter once you have clicked 'Generate Links' and the link is visible..."
-        )
-    sleep(5)
-    link = find_element(
+    return _gen_mhs_link(
         driver,
-        By.NAME,
-        "ctrl__Controls_Product_Wizard_InviteWizardContainer_ascx$CreateLink$txtLink",
-    ).get_attribute("value")
-    if not link:
-        link = _find_link_in_pending_invitations(
-            driver, services, client, "CAARS 2", "Self-Report"
-        )
-    if not link:
-        raise ValueError("Link is None")
-
-    logger.success(f"Returning link {link} and accounts_created {accounts_created}")
-    return link, accounts_created
+        services,
+        client,
+        accounts_created,
+        product="CAARS 2",
+        description="CAARS 2",
+        rater_type="Self-Report",
+        link_locator=(
+            By.NAME,
+            "ctrl__Controls_Product_Wizard_InviteWizardContainer_ascx$CreateLink$txtLink",
+        ),
+        link_wait=5,
+    )

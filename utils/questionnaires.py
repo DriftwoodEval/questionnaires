@@ -3,13 +3,13 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date, datetime
 from pathlib import Path
-from typing import cast
+from typing import NamedTuple, cast
 from urllib.parse import urlparse
 
 import pandas as pd
 from dateutil.relativedelta import relativedelta
 from driftwood_common.constants import BUSINESS_TIMEZONE
-from driftwood_common.timezone import business_date_to_utc
+from driftwood_common.timezone import business_date_to_utc, now_business
 from loguru import logger
 from selenium.common.exceptions import (
     NoSuchElementException,
@@ -40,6 +40,9 @@ from utils.selenium import (
 )
 
 MAX_WORKERS = 5
+
+# Sent and still waiting on the client.
+PENDING_STATUSES = ("PENDING", "POSTDA_PENDING", "POSTEVAL_PENDING")
 
 
 def _in_current_session(client: ClientWithQuestionnaires, q: Questionnaire) -> bool:
@@ -83,15 +86,7 @@ def filter_inactive_and_not_pending(
         for client in clients.values()
         if client.status is True
         and any(
-            q.get("status")
-            in [
-                "PENDING",
-                # "SPANISH",
-                "POSTDA_PENDING",
-                "POSTEVAL_PENDING",
-                "IGNORING",
-                "RESPONDED",
-            ]
+            q.get("status") in (*PENDING_STATUSES, "IGNORING", "RESPONDED")
             for q in client.questionnaires
             if isinstance(q, dict) and _in_current_session(client, q)
         )
@@ -404,12 +399,7 @@ def get_most_recent_not_done(
     pending_and_sent = (
         q
         for q in client.questionnaires
-        if (
-            q["status"] == "PENDING"
-            or q["status"] == "POSTDA_PENDING"
-            or q["status"] == "POSTEVAL_PENDING"
-            # or q["status"] == "SPANISH"
-        )
+        if q["status"] in PENDING_STATUSES
         and q["sent"] is not None
         and _in_current_session(client, q)
     )
@@ -614,7 +604,7 @@ def _resolve_applicable_rules(
         groups.setdefault(key, []).append(rule)
 
     age_in_years = relativedelta(
-        most_recent_eval_date or date.today(), client.dob
+        most_recent_eval_date or now_business().date(), client.dob
     ).years
     applicable: list[dict] = []
 
@@ -639,6 +629,144 @@ def _resolve_applicable_rules(
     return applicable, age_in_years
 
 
+class _BatteryRules(NamedTuple):
+    """A client's applicable rules, with their questionnaire types split by battery."""
+
+    applicable: list[dict]
+    age_in_years: int | None
+    da_only: set[str]
+    eval_only: set[str]
+    daeval: set[str]
+
+
+def _resolve_battery_rules(
+    client: ClientWithQuestionnaires,
+    rules: list[dict],
+    most_recent_eval_date: date | None = None,
+) -> _BatteryRules:
+    """Resolve a client's applicable rules once and bucket their types by battery."""
+    applicable, age_in_years = _resolve_applicable_rules(
+        client, rules, most_recent_eval_date
+    )
+    battery = _BatteryRules(applicable, age_in_years, set(), set(), set())
+    buckets = {
+        "DA": battery.da_only,
+        "EVAL": battery.eval_only,
+        "DAEVAL": battery.daeval,
+    }
+    for rule in applicable:
+        if rule["daeval"] in buckets:
+            buckets[rule["daeval"]].update(rule.get("questionnaires") or [])
+    return battery
+
+
+def _resolve_da_eval(
+    battery: _BatteryRules, have: set[str]
+) -> tuple[bool | None, bool | None, tuple[bool, bool, bool]]:
+    """Whether the DA and EVAL batteries are covered by the `have` types.
+
+    Each of DA and EVAL is satisfied by its own rules alone, or by the DAEVAL
+    rules alone; None means there's no rule for it. Also returns the raw
+    (da_ok, eval_ok, daeval_ok) flags for debug logging.
+    """
+    da_ok = bool(battery.da_only) and battery.da_only.issubset(have)
+    eval_ok = bool(battery.eval_only) and battery.eval_only.issubset(have)
+    daeval_ok = bool(battery.daeval) and battery.daeval.issubset(have)
+
+    da: bool | None = None
+    if da_ok or daeval_ok:
+        da = True
+    elif battery.da_only:
+        da = False
+
+    eval_: bool | None = None
+    if eval_ok or daeval_ok:
+        eval_ = True
+    elif battery.eval_only:
+        eval_ = False
+
+    return da, eval_, (da_ok, eval_ok, daeval_ok)
+
+
+def _battery_sent(
+    client: ClientWithQuestionnaires, battery: _BatteryRules, verbose: bool
+) -> tuple[bool | None, bool | None]:
+    unsent_statuses = {"JUST_ADDED", "ARCHIVED"}
+    active_sent_types = {
+        q["questionnaireType"]
+        for q in client.questionnaires
+        if q.get("status") not in unsent_statuses and _in_current_session(client, q)
+    }
+    da_sent, eval_sent, (da_ok, eval_ok, daeval_ok) = _resolve_da_eval(
+        battery, active_sent_types
+    )
+
+    if verbose:
+        all_q_statuses = {
+            q["questionnaireType"]: q["status"] for q in client.questionnaires
+        }
+        logger.debug(
+            f"[battery-sent] {client.fullName} (ID:{client.id}) "
+            f"asdAdhd={client.asdAdhd!r} age={battery.age_in_years}"
+        )
+        logger.debug(
+            f"  applicable rules ({len(battery.applicable)}): "
+            + ", ".join(
+                f"[{r['daeval']}:{r['diagnosis']}]={r['questionnaires']}"
+                for r in battery.applicable
+            )
+        )
+        logger.debug(
+            f"  da_only={battery.da_only} eval_only={battery.eval_only} daeval={battery.daeval}"
+        )
+        logger.debug(
+            f"  da_ok={da_ok} eval_ok={eval_ok} daeval_ok={daeval_ok} | active={active_sent_types}"
+        )
+        logger.debug(f"  all_statuses={all_q_statuses}")
+        if da_sent is False:
+            logger.warning(f"  MISSING from DA: {battery.da_only - active_sent_types}")
+        if eval_sent is False:
+            logger.warning(
+                f"  MISSING from EVAL: {battery.eval_only - active_sent_types}"
+            )
+        logger.info(f"  => da_sent={da_sent}  eval_sent={eval_sent}")
+
+    return da_sent, eval_sent
+
+
+def _battery_done(
+    client: ClientWithQuestionnaires, battery: _BatteryRules, verbose: bool
+) -> tuple[bool | None, bool | None]:
+    done_statuses = {"COMPLETED", "EXTERNAL"}
+    completed_types = {
+        q["questionnaireType"]
+        for q in client.questionnaires
+        if q.get("status") in done_statuses and _in_current_session(client, q)
+    }
+    da_done, eval_done, (da_ok, eval_ok, daeval_ok) = _resolve_da_eval(
+        battery, completed_types
+    )
+
+    if verbose:
+        logger.debug(
+            f"[battery-done] {client.fullName} (ID:{client.id}) "
+            f"asdAdhd={client.asdAdhd!r} age={battery.age_in_years}"
+        )
+        logger.debug(
+            f"  da_only={battery.da_only} eval_only={battery.eval_only} daeval={battery.daeval}"
+        )
+        logger.debug(
+            f"  da_ok={da_ok} eval_ok={eval_ok} daeval_ok={daeval_ok} | completed={completed_types}"
+        )
+        if da_done is False:
+            logger.warning(f"  NOT DONE in DA: {battery.da_only - completed_types}")
+        if eval_done is False:
+            logger.warning(f"  NOT DONE in EVAL: {battery.eval_only - completed_types}")
+        logger.info(f"  => da_done={da_done}  eval_done={eval_done}")
+
+    return da_done, eval_done
+
+
 def check_battery_sent(
     client: ClientWithQuestionnaires,
     rules: list[dict],
@@ -648,86 +776,16 @@ def check_battery_sent(
     """Check if DA and EVAL questionnaire batteries have been sent for a client.
 
     Returns (da_sent, eval_sent) where each is:
-      True  — all required types exist and all have status != JUST_ADDED and != ARCHIVED
-      False — any required type is missing, JUST_ADDED, or ARCHIVED
-      None  — no applicable rules for this battery (don't update the column)
+      True: all required types exist and all have status != JUST_ADDED and != ARCHIVED
+      False: any required type is missing, JUST_ADDED, or ARCHIVED
+      None: no applicable rules for this battery (don't update the column)
 
     Rule selection prefers matching against questionnaires already sent to
     the client (see `_resolve_applicable_rules`); `most_recent_eval_date`,
     if given, is only used as an age fallback when nothing's been sent yet.
     """
-    applicable, age_in_years = _resolve_applicable_rules(
-        client, rules, most_recent_eval_date
-    )
-
-    da_only_types: set[str] = set()
-    eval_only_types: set[str] = set()
-    daeval_types: set[str] = set()
-    for rule in applicable:
-        qs: list[str] = rule.get("questionnaires") or []
-        if rule["daeval"] == "DA":
-            da_only_types.update(qs)
-        elif rule["daeval"] == "EVAL":
-            eval_only_types.update(qs)
-        elif rule["daeval"] == "DAEVAL":
-            daeval_types.update(qs)
-
-    unsent_statuses = {"JUST_ADDED", "ARCHIVED"}
-    active_sent_types = {
-        q["questionnaireType"]
-        for q in client.questionnaires
-        if q.get("status") not in unsent_statuses and _in_current_session(client, q)
-    }
-
-    da_ok = bool(da_only_types) and da_only_types.issubset(active_sent_types)
-    eval_ok = bool(eval_only_types) and eval_only_types.issubset(active_sent_types)
-    daeval_ok = bool(daeval_types) and daeval_types.issubset(active_sent_types)
-
-    # DA: satisfied by DA rules alone, or by DAEVAL rules alone
-    da_sent: bool | None = None
-    if da_ok or daeval_ok:
-        da_sent = True
-    elif da_only_types:
-        da_sent = False
-
-    # EVAL: satisfied by EVAL rules alone, or by DAEVAL rules alone
-    eval_sent: bool | None = None
-    if eval_ok or daeval_ok:
-        eval_sent = True
-    elif eval_only_types:
-        eval_sent = False
-
-    if verbose:
-        all_q_statuses = {
-            q["questionnaireType"]: q["status"] for q in client.questionnaires
-        }
-        logger.debug(
-            f"[battery-sent] {client.fullName} (ID:{client.id}) "
-            f"asdAdhd={client.asdAdhd!r} age={age_in_years}"
-        )
-        logger.debug(
-            f"  applicable rules ({len(applicable)}): "
-            + ", ".join(
-                f"[{r['daeval']}:{r['diagnosis']}]={r['questionnaires']}"
-                for r in applicable
-            )
-        )
-        logger.debug(
-            f"  da_only={da_only_types} eval_only={eval_only_types} daeval={daeval_types}"
-        )
-        logger.debug(
-            f"  da_ok={da_ok} eval_ok={eval_ok} daeval_ok={daeval_ok} | active={active_sent_types}"
-        )
-        logger.debug(f"  all_statuses={all_q_statuses}")
-        if da_sent is False:
-            logger.warning(f"  MISSING from DA: {da_only_types - active_sent_types}")
-        if eval_sent is False:
-            logger.warning(
-                f"  MISSING from EVAL: {eval_only_types - active_sent_types}"
-            )
-        logger.info(f"  => da_sent={da_sent}  eval_sent={eval_sent}")
-
-    return da_sent, eval_sent
+    battery = _resolve_battery_rules(client, rules, most_recent_eval_date)
+    return _battery_sent(client, battery, verbose)
 
 
 def check_battery_completeness(
@@ -739,70 +797,26 @@ def check_battery_completeness(
     """Check if DA and EVAL questionnaire batteries are complete for a client.
 
     Returns (da_done, eval_done) where each is:
-      True  — all required types for this battery are COMPLETED or EXTERNAL
-      False — at least one required type is not done
-      None  — no applicable rules for this battery (don't update the column)
+      True: all required types for this battery are COMPLETED or EXTERNAL
+      False: at least one required type is not done
+      None: no applicable rules for this battery (don't update the column)
 
-    Rule selection prefers matching against questionnaires already sent to
-    the client (see `_resolve_applicable_rules`); `most_recent_eval_date`,
-    if given, is only used as an age fallback when nothing's been sent yet.
+    Rule selection is the same as `check_battery_sent`.
     """
-    applicable, age_in_years = _resolve_applicable_rules(
-        client, rules, most_recent_eval_date
-    )
+    battery = _resolve_battery_rules(client, rules, most_recent_eval_date)
+    return _battery_done(client, battery, verbose)
 
-    da_only_types: set[str] = set()
-    eval_only_types: set[str] = set()
-    daeval_types: set[str] = set()
-    for rule in applicable:
-        qs: list[str] = rule.get("questionnaires") or []
-        if rule["daeval"] == "DA":
-            da_only_types.update(qs)
-        elif rule["daeval"] == "EVAL":
-            eval_only_types.update(qs)
-        elif rule["daeval"] == "DAEVAL":
-            daeval_types.update(qs)
 
-    done_statuses = {"COMPLETED", "EXTERNAL"}
-    completed_types = {
-        q["questionnaireType"]
-        for q in client.questionnaires
-        if q.get("status") != "ARCHIVED"
-        and q.get("status") in done_statuses
-        and _in_current_session(client, q)
-    }
-
-    da_ok = bool(da_only_types) and da_only_types.issubset(completed_types)
-    eval_ok = bool(eval_only_types) and eval_only_types.issubset(completed_types)
-    daeval_ok = bool(daeval_types) and daeval_types.issubset(completed_types)
-
-    da_done: bool | None = None
-    if da_ok or daeval_ok:
-        da_done = True
-    elif da_only_types:
-        da_done = False
-
-    eval_done: bool | None = None
-    if eval_ok or daeval_ok:
-        eval_done = True
-    elif eval_only_types:
-        eval_done = False
-
-    if verbose:
-        logger.debug(
-            f"[battery-done] {client.fullName} (ID:{client.id}) "
-            f"asdAdhd={client.asdAdhd!r} age={age_in_years}"
-        )
-        logger.debug(
-            f"  da_only={da_only_types} eval_only={eval_only_types} daeval={daeval_types}"
-        )
-        logger.debug(
-            f"  da_ok={da_ok} eval_ok={eval_ok} daeval_ok={daeval_ok} | completed={completed_types}"
-        )
-        if da_done is False:
-            logger.warning(f"  NOT DONE in DA: {da_only_types - completed_types}")
-        if eval_done is False:
-            logger.warning(f"  NOT DONE in EVAL: {eval_only_types - completed_types}")
-        logger.info(f"  => da_done={da_done}  eval_done={eval_done}")
-
-    return da_done, eval_done
+def check_batteries(
+    client: ClientWithQuestionnaires,
+    rules: list[dict],
+    verbose: bool = False,
+    most_recent_eval_date: date | None = None,
+) -> tuple[tuple[bool | None, bool | None], tuple[bool | None, bool | None]]:
+    """Both `check_battery_sent` and `check_battery_completeness`, resolving
+    the client's rules once. Returns ((da_sent, eval_sent), (da_done, eval_done)).
+    """
+    battery = _resolve_battery_rules(client, rules, most_recent_eval_date)
+    # Done first, matching the old log order of the two checks.
+    done = _battery_done(client, battery, verbose)
+    return _battery_sent(client, battery, verbose), done
