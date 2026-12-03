@@ -1050,35 +1050,19 @@ def log_referral_msg_not_sent(config: Config, client_id: int) -> None:
         db_connection.commit()
 
 
-def get_matched_client_ids(config: Config) -> set[int]:
-    """Return the set of client IDs with at least one eligible evaluator.
-
-    Backed by emr_client_eval, which winnonah's client-evaluator matching job
-    keeps up to date for every client based on insurance and location. A
-    client absent from this set has no eligible evaluator, same as the
-    "possible private pay" check on the winnonah client dashboard.
-    """
-    db_connection = get_db(config)
-    with db_connection, db_connection.cursor() as cursor:
-        cursor.execute("SELECT DISTINCT clientId FROM emr_client_eval")
-        rows = cursor.fetchall()
-    return {row["clientId"] for row in rows}
-
-
 def log_referral_msg(
     config: Config,
     client_id: int,
     openphone_message_id: str,
-    is_private_pay_outreach: bool = False,
 ) -> None:
     """Log that a referral message was delivered to a client."""
     db_connection = get_db(config)
     with db_connection, db_connection.cursor() as cursor:
         cursor.execute(
             "INSERT IGNORE INTO emr_referral_msg_log "
-            "(clientId, openphoneMessageId, isPrivatePayOutreach, sentAt) "
-            "VALUES (%s, %s, %s, NOW())",
-            (client_id, openphone_message_id, is_private_pay_outreach),
+            "(clientId, openphoneMessageId, sentAt) "
+            "VALUES (%s, %s, NOW())",
+            (client_id, openphone_message_id),
         )
         if cursor.rowcount == 0:
             # INSERT IGNORE hides errors, so a client with no log row would be
@@ -1093,7 +1077,6 @@ def log_referral_msg(
             client_id,
             detail={
                 "openphoneMessageId": openphone_message_id,
-                "isPrivatePayOutreach": is_private_pay_outreach,
             },
         )
         db_connection.commit()

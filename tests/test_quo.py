@@ -39,11 +39,9 @@ class TestQuoSetup:
             config_factory,
             name="andrew",
             referral_sender_name="jordan",
-            private_pay_sender_name="nobody",
         )
         assert quo.default_user == "US_ANDREW"
         assert quo.referral_user == "US_JORDAN"
-        assert quo.private_pay_referral_user is None
 
 
 class TestHistoryCache:

@@ -35,9 +35,6 @@ class Quo(QuoClient):
         )
         self.config = config
         self.referral_user = self._resolve_user_id(config.referral_sender_name, users)
-        self.private_pay_referral_user = self._resolve_user_id(
-            config.private_pay_sender_name, users
-        )
         # (phone, direction) -> (since the fetch covered, messages newest first)
         self._history: dict[
             tuple[str, MessageDirection | None],

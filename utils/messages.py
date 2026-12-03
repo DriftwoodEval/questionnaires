@@ -2,40 +2,16 @@ import re
 from collections.abc import Sequence
 from datetime import datetime, timedelta
 
-from dateutil.relativedelta import relativedelta
 from driftwood_common.quo import fill_placeholders
 from driftwood_common.timezone import now_business
 from loguru import logger
 
 from utils.custom_types import (
-    ClientFromDB,
     ClientWithQuestionnaires,
     Config,
     Questionnaire,
 )
 from utils.questionnaires import PENDING_STATUSES
-
-# Matches the "possible private pay" criteria used by winnonah's client
-# dashboard (getPossiblePrivatePay in src/server/api/routers/client.ts):
-# no insurance on file, not already confirmed private pay, and not in a
-# district we can't work with regardless of payment.
-DD4_SCHOOL_DISTRICT = "Dorchester School District 4"
-
-
-def is_potential_private_pay(client: ClientFromDB, has_matched_evaluator: bool) -> bool:
-    """Whether the client is a potential private pay candidate.
-
-    True if they have no insurance on file and aren't already confirmed
-    private pay, or if they have no evaluator eligible to take them.
-    """
-    no_insurance_on_file = (
-        not client.primaryInsurance
-        and not client.secondaryInsurance
-        and not client.privatePay
-        and client.schoolDistrict != DD4_SCHOOL_DISTRICT
-    )
-    return no_insurance_on_file or not has_matched_evaluator
-
 
 PORTAL_LINK = "https://portal.therapyappointment.com"
 
@@ -60,35 +36,11 @@ CHARTER_SCHOOL_FORMS_MESSAGE = (
 )
 
 
-def build_referral_message(
-    config: Config, client: ClientFromDB, has_matched_evaluator: bool
-) -> str:
-    """Builds the referral-received message to send to a newly added client.
-
-    Potential private pay clients (see is_potential_private_pay) get an
-    outreach message asking for insurance information or private pay intent.
-    Clients under 3 also get asked about BabyNet/Early Intervention involvement.
-    """
-    if not is_potential_private_pay(client, has_matched_evaluator):
-        return (
-            "This is Driftwood Evaluation Center. We have received your referral. "
-            "We are managing a very large amount of patients and will reach out to "
-            "you as soon as we can. Thank you!"
-        )
-
-    message = (
-        f"Hello, this is {config.private_pay_sender_name} from Driftwood Evaluation "
-        "Center. I'm reaching out regarding a referral we received for an evaluation. We are "
-        "not showing insurance on file, can you share your insurance information "
-        "with us? We also offer private pay options. Please reply on how you "
-        "would like to proceed."
-    )
-
-    age_in_years = relativedelta(now_business().date(), client.dob).years
-    if age_in_years < 3:
-        message += " Are you working with anyone from Babynet or Early Intervention?"
-
-    return message
+REFERRAL_MESSAGE = (
+    "This is Driftwood Evaluation Center. We have received your referral. "
+    "We are managing a very large amount of patients and will reach out to "
+    "you as soon as we can. Thank you!"
+)
 
 
 # Default global reminder messages, seeded into emr_questionnaire_reminder_template

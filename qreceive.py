@@ -26,7 +26,6 @@ from utils.custom_types import (
 )
 from utils.database import (
     get_clients_to_text_about_charter_school_forms,
-    get_matched_client_ids,
     get_most_recent_eval_appointment_dates,
     get_most_recent_failure,
     get_previous_clients,
@@ -52,10 +51,9 @@ from utils.google import (
 )
 from utils.messages import (
     CHARTER_SCHOOL_FORMS_MESSAGE,
+    REFERRAL_MESSAGE,
     REMINDER_STAGES,
-    build_referral_message,
     infer_reminder_progress,
-    is_potential_private_pay,
     render_reminder_message,
     resolve_reminder_variant,
 )
@@ -1224,7 +1222,6 @@ def main(
                     days=10
                 )
                 sent_referral_ids = get_sent_referral_client_ids(config)
-                matched_client_ids = get_matched_client_ids(config)
                 recent_referral_phones = get_recent_referral_phone_numbers(
                     config, REFERRAL_PHONE_LOOKBACK_DAYS
                 )
@@ -1271,28 +1268,17 @@ def main(
                     logger.info(
                         f"Sending referral message to new client {client.fullName} (id {client.id}, added {client.addedDate})"
                     )
-                    has_matched_evaluator = client.id in matched_client_ids
-                    is_private_pay_outreach = is_potential_private_pay(
-                        client, has_matched_evaluator
-                    )
-                    referral_msg = build_referral_message(
-                        config, client, has_matched_evaluator
-                    )
                     if send_referral_texts:
                         message_id = text_clients(
                             quo,
                             email_info,
                             numbers_sent,
                             [client],
-                            referral_msg,
+                            REFERRAL_MESSAGE,
                             phone_number=client.phoneNumber,
                             what="referral msg",
                             label="New referral",
-                            user_blame=(
-                                quo.private_pay_referral_user
-                                if is_private_pay_outreach
-                                else quo.referral_user
-                            ),
+                            user_blame=quo.referral_user,
                         )
                         if message_id is not None:
                             # Log at send time, not after the delivery check, so
@@ -1303,7 +1289,6 @@ def main(
                                     config,
                                     client.id,
                                     message_id,
-                                    is_private_pay_outreach=is_private_pay_outreach,
                                 )
                             except Exception as log_err:
                                 logger.error(
@@ -1312,7 +1297,7 @@ def main(
                             messages_sent.append((client, message_id, "referral"))
                     elif dry_run:
                         logger.info(
-                            f"[DRY RUN] Would send referral msg to {client.fullName} ({client.phoneNumber}):\n{referral_msg}"
+                            f"[DRY RUN] Would send referral msg to {client.fullName} ({client.phoneNumber}):\n{REFERRAL_MESSAGE}"
                         )
                 set_log_client(None)
 

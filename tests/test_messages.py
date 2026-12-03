@@ -1,14 +1,10 @@
 from datetime import date
 
 import pytest
-from dateutil.relativedelta import relativedelta
 
 from utils.messages import (
-    DD4_SCHOOL_DISTRICT,
     DEFAULT_REMINDER_TEMPLATES,
-    build_referral_message,
     format_ta_message,
-    is_potential_private_pay,
     render_reminder_message,
 )
 
@@ -35,130 +31,6 @@ class TestFormatTaMessage:
 
     def test_empty_list_is_empty_string(self):
         assert format_ta_message([]) == ""
-
-
-class TestIsPotentialPrivatePay:
-    @pytest.mark.parametrize(
-        ("primary_insurance", "secondary_insurance", "private_pay", "school_district"),
-        [
-            ("Blue Cross", None, False, None),
-            (None, ["Molina"], False, None),
-            (None, None, True, None),
-            (None, None, False, DD4_SCHOOL_DISTRICT),
-        ],
-    )
-    def test_excluded_when_matched_and_no_private_pay_indicator(
-        self,
-        referral_client_factory,
-        primary_insurance,
-        secondary_insurance,
-        private_pay,
-        school_district,
-    ):
-        client = referral_client_factory(
-            primary_insurance=primary_insurance,
-            secondary_insurance=secondary_insurance,
-            private_pay=private_pay,
-            school_district=school_district,
-        )
-        assert is_potential_private_pay(client, has_matched_evaluator=True) is False
-
-    def test_no_insurance_not_private_pay_not_dd4_is_potential_private_pay(
-        self, referral_client_factory
-    ):
-        client = referral_client_factory(
-            primary_insurance=None,
-            secondary_insurance=None,
-            private_pay=False,
-            school_district="Some Other District",
-        )
-        assert is_potential_private_pay(client, has_matched_evaluator=True) is True
-
-    def test_no_matched_evaluator_is_potential_private_pay_even_with_insurance(
-        self, referral_client_factory
-    ):
-        client = referral_client_factory(primary_insurance="Blue Cross")
-        assert is_potential_private_pay(client, has_matched_evaluator=False) is True
-
-
-class TestBuildReferralMessage:
-    @pytest.mark.parametrize(
-        ("primary_insurance", "secondary_insurance", "private_pay", "school_district"),
-        [
-            ("Blue Cross", None, False, None),
-            (None, ["Molina"], False, None),
-            (None, None, True, None),
-            (None, None, False, DD4_SCHOOL_DISTRICT),
-        ],
-    )
-    def test_matched_non_potential_private_pay_gets_generic_message(
-        self,
-        *,
-        config_factory,
-        referral_client_factory,
-        primary_insurance,
-        secondary_insurance,
-        private_pay,
-        school_district,
-    ):
-        config = config_factory()
-        client = referral_client_factory(
-            primary_insurance=primary_insurance,
-            secondary_insurance=secondary_insurance,
-            private_pay=private_pay,
-            school_district=school_district,
-        )
-        message = build_referral_message(config, client, has_matched_evaluator=True)
-        assert "We have received your referral" in message
-        assert "insurance" not in message.lower()
-
-    def test_no_insurance_on_file_gets_private_pay_outreach(
-        self, config_factory, referral_client_factory
-    ):
-        config = config_factory(private_pay_sender_name="Melissa")
-        client = referral_client_factory(
-            primary_insurance=None,
-            private_pay=False,
-            dob=date.today() - relativedelta(years=10),
-        )
-        message = build_referral_message(config, client, has_matched_evaluator=True)
-        assert "Melissa" in message
-        assert "not showing insurance on file" in message
-        assert "private pay options" in message
-        assert "Babynet" not in message
-
-    def test_no_matched_evaluator_gets_private_pay_outreach_despite_insurance(
-        self, config_factory, referral_client_factory
-    ):
-        config = config_factory(private_pay_sender_name="Melissa")
-        client = referral_client_factory(
-            primary_insurance="Blue Cross",
-            dob=date.today() - relativedelta(years=10),
-        )
-        message = build_referral_message(config, client, has_matched_evaluator=False)
-        assert "private pay options" in message
-
-    def test_under_three_gets_babynet_question(
-        self, config_factory, referral_client_factory
-    ):
-        config = config_factory()
-        client = referral_client_factory(
-            primary_insurance=None,
-            dob=date.today() - relativedelta(years=2),
-        )
-        message = build_referral_message(config, client, has_matched_evaluator=True)
-        assert "Babynet or Early Intervention" in message
-
-    def test_three_or_older_does_not_get_babynet_question(
-        self, config_factory, referral_client_factory
-    ):
-        config = config_factory()
-        client = referral_client_factory(
-            primary_insurance=None,
-            dob=date.today() - relativedelta(years=3),
-        )
-        message = build_referral_message(config, client, has_matched_evaluator=True)
-        assert "Babynet" not in message
 
 
 class TestRenderReminderMessage:
