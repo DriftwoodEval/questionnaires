@@ -61,6 +61,7 @@ from utils.progress_bar import PinnedProgressBar
 from utils.records import normalize_district, resolve_school_contact
 from utils.selenium import (
     initialize_selenium,
+    quit_selenium,
 )
 from utils.task_tracker import track_task
 
@@ -716,7 +717,7 @@ def main(
             set_log_client(None)
         finally:
             logger.debug("Closing WebDriver.")
-            driver.quit()
+            quit_selenium(driver)
 
         email_verb = "would be sent (dry run)" if dry_run else "sent"
         logger.info(

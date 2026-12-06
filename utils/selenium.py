@@ -88,6 +88,7 @@ def initialize_selenium() -> WebDriver:
     assert isinstance(driver.command_executor, RemoteConnection)
     assert driver.command_executor.client_config is not None
     driver.command_executor.client_config.timeout = 25
+    _raise_socket_timeouts_as_timeout_exception(driver.command_executor)
     # Selenium's default page load timeout is 300s. Some sites (e.g. QGlobal)
     # occasionally never fire the page load complete event, which would hang
     # any navigation (driver.get, or a click that triggers a full page load)
@@ -115,6 +116,51 @@ def command_timeout(driver: WebDriver, seconds: float) -> Iterator[None]:
         client_config.timeout = previous
 
 
+def _raise_socket_timeouts_as_timeout_exception(executor: RemoteConnection) -> None:
+    """Make a chromedriver socket timeout raise Selenium's TimeoutException.
+
+    urllib3 raises its own timeout error (bare for POST commands, wrapped in
+    MaxRetryError for GET), which is not a WebDriverException, so the
+    `except TimeoutException` and `except WebDriverException` handlers
+    throughout the platform code would miss it. Converting it at the command
+    layer lets all of them catch a hung chromedriver.
+    """
+    execute = executor.execute
+
+    def execute_converting_timeouts(*args, **kwargs):
+        try:
+            return execute(*args, **kwargs)
+        except (Urllib3TimeoutError, MaxRetryError) as e:
+            raise TimeoutException(str(e)) from e
+
+    executor.execute = execute_converting_timeouts  # type: ignore[method-assign]
+
+
+def _kill_chromedriver(driver: WebDriver) -> None:
+    """SIGKILL chromedriver's whole process group (it and its Chrome)."""
+    service = getattr(driver, "service", None)
+    process = getattr(service, "process", None)
+    if process is None:
+        return
+    with contextlib.suppress(Exception):
+        os.killpg(os.getpgid(process.pid), signal.SIGKILL)
+    with contextlib.suppress(Exception):
+        # Reap it so it doesn't linger as a zombie.
+        process.wait(timeout=5)
+
+
+def quit_selenium(driver: WebDriver) -> None:
+    """Quit the driver, force-killing it if chromedriver is too wedged to answer.
+
+    driver.quit() is itself a command, so on a wedged session it raises a
+    socket timeout and leaves Chrome running. Never raises.
+    """
+    try:
+        driver.quit()
+    except Exception:
+        _kill_chromedriver(driver)
+
+
 def restart_selenium(driver: WebDriver) -> None:
     """Recover from a wedged chromedriver session by force-killing it and
     replacing it in place with a fresh one.
@@ -135,14 +181,7 @@ def restart_selenium(driver: WebDriver) -> None:
     the new session without needing to be reassigned.
     """
     logger.warning("Restarting Selenium after a wedged session")
-    service = getattr(driver, "service", None)
-    process = getattr(service, "process", None)
-    if process is not None:
-        with contextlib.suppress(Exception):
-            os.killpg(os.getpgid(process.pid), signal.SIGKILL)
-        with contextlib.suppress(Exception):
-            # Reap it so it doesn't linger as a zombie.
-            process.wait(timeout=5)
+    _kill_chromedriver(driver)
     new_driver = initialize_selenium()
     driver.__dict__.clear()  # type: ignore[attr-defined]
     driver.__dict__.update(new_driver.__dict__)  # type: ignore[attr-defined]

@@ -73,6 +73,7 @@ from utils.questionnaires import (
 )
 from utils.selenium import (
     initialize_selenium,
+    quit_selenium,
 )
 from utils.task_tracker import track_task
 
@@ -608,7 +609,7 @@ def diagnose_client(
         else:
             logger.info("Spanish-speaking, portal/docs checks skipped")
     finally:
-        driver.quit()
+        quit_selenium(driver)
 
     summarize()
 

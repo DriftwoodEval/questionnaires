@@ -34,6 +34,7 @@ from utils.platforms.mhs import check_mhs_completed
 from utils.platforms.novopsych import check_novopsych_completed
 from utils.selenium import (
     initialize_selenium,
+    quit_selenium,
     save_screenshot_to_path,
     wait_for_page_load,
     wait_for_url_stability,
@@ -343,7 +344,7 @@ def check_questionnaires(
                     )
                     return client.id, False
                 finally:
-                    q_driver.quit()
+                    quit_selenium(q_driver)
             except WebDriverException as e:
                 if "Read timed out" in str(e) and attempt < 2:
                     logger.warning(
