@@ -18,11 +18,23 @@ from utils.selenium import initialize_selenium
 LINK_TEXT = "Receiving Consent to Release of Information"
 
 
-def _row(name: str, assigned: str, status: str, href: str | None) -> str:
+def _row(
+    name: str,
+    assigned: str,
+    status: str,
+    href: str | None,
+    category: str | None = "Clinical",
+) -> str:
     name_html = name if href is None else f'<a href="{href}"><span>{name}</span></a>'
+    # Some real rows put a category chip ("Clinical") next to the name, some don't.
+    category_html = (
+        f'<span class="v-chip docs-chip"><div class="v-chip__content">{category}</div></span>'
+        if category
+        else ""
+    )
     return (
         "<tr>"
-        f'<td><div class="doc-name">{name_html}</div></td>'
+        f'<td><div class="doc-name">{name_html}{category_html}</div></td>'
         f'<td data-label="Assigned"><span title="{assigned}">{assigned[:8]}</span></td>'
         '<td data-label="Therapist">Someone, LPES</td>'
         f'<td><span class="v-chip docs-chip"><div class="v-chip__content">{status}</div></span></td>'
@@ -115,7 +127,7 @@ def test_raises_when_newest_copy_is_not_completed(driver):
     driver.get(
         _page(
             _row(LINK_TEXT, "02/25/2026 11:31 AM", COMPLETED, "/forms/old"),
-            _row(LINK_TEXT, "06/01/2026 09:00 AM", "Not Started", None),
+            _row(LINK_TEXT, "06/01/2026 09:00 AM", "Not Started", None, category=None),
         )
     )
     with pytest.raises(NoSuchElementException, match="is not completed"):

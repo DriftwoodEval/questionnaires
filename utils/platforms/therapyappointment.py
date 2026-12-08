@@ -208,8 +208,16 @@ def _row_form_name(row: WebElement) -> str:
 
 
 def _row_status(row: WebElement) -> str:
-    """Status chip text of a Docs & Forms row, e.g. "Completed 11/3/26"."""
-    return _row_text(row, ".//span[contains(@class, 'docs-chip')]")
+    """Status chip text of a Docs & Forms row, e.g. "Completed 11/3/26".
+
+    The form name cell has its own docs-chip (the category, e.g. "Clinical"),
+    so chips inside the name div are skipped.
+    """
+    return _row_text(
+        row,
+        ".//span[contains(@class, 'docs-chip')]"
+        "[not(ancestor::div[contains(@class, 'doc-name')])]",
+    )
 
 
 _SHOW_ALL_XPATH = "//button[normalize-space(.)='Show All']"
