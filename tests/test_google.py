@@ -153,6 +153,39 @@ class TestBuildAdminEmailReplies:
         assert "replied" not in text
 
 
+class TestFriendlyError:
+    @pytest.mark.parametrize(
+        "raw",
+        [
+            "HTTPConnectionPool(host='localhost', port=38365): Read timed out. (read timeout=120)",
+            "HTTPSConnectionPool(host='example.com', port=443): Read timed out.",
+        ],
+    )
+    def test_read_timeout_is_replaced(self, raw):
+        assert google.friendly_error(raw) == "site failed to respond in time"
+
+    def test_prefix_kept_and_other_text_untouched(self):
+        raw = "Run failed: HTTPConnectionPool(host='localhost', port=1): Read timed out. (read timeout=120)"
+        assert (
+            google.friendly_error(raw) == "Run failed: site failed to respond in time"
+        )
+        assert google.friendly_error("portal not opened") == "portal not opened"
+
+    def test_email_uses_friendly_text(self, client_factory):
+        raw = "HTTPConnectionPool(host='localhost', port=38365): Read timed out. (read timeout=120)"
+        info: AdminEmailInfo = {
+            "ignoring": [],
+            "replies": {},
+            "completed": [],
+            "call": [],
+            "failed": [(client_factory(client_id=1), raw)],
+            "errors": [raw],
+        }
+        text, html_body = google.build_admin_email(info)
+        assert "HTTPConnectionPool" not in text + html_body
+        assert text.count("site failed to respond in time") == 2
+
+
 class TestBatchUpdatePunchList:
     def _run(self, monkeypatch, sheet_rows, updates):
         sheet = MagicMock()

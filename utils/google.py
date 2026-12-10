@@ -217,6 +217,16 @@ def get_mhs_verification_code(
     )
 
 
+_READ_TIMEOUT = re.compile(
+    r"HTTPS?ConnectionPool\([^)]*\): Read timed out\.(?: \(read timeout=[\d.]+\))?"
+)
+
+
+def friendly_error(text: str) -> str:
+    """Swap raw read-timeout messages (host, port, timeout) for plain wording."""
+    return _READ_TIMEOUT.sub("site failed to respond in time", text)
+
+
 def build_admin_email(email_info: AdminEmailInfo) -> tuple[str, str]:
     """Builds an email to admin based on the grouped clients.
 
@@ -229,16 +239,15 @@ def build_admin_email(email_info: AdminEmailInfo) -> tuple[str, str]:
     email_text = ""
     email_html = ""
 
-    if email_info["errors"]:
+    errors = [friendly_error(error) for error in email_info["errors"]]
+    failed = [(item[0], friendly_error(item[1])) for item in email_info["failed"]]
+
+    if errors:
         email_text += (
-            "Errors:\n"
-            + "\n".join([f"- {error}" for error in email_info["errors"]])
-            + "\n\n"
+            "Errors:\n" + "\n".join([f"- {error}" for error in errors]) + "\n\n"
         )
         email_html += (
-            "<h2>Errors</h2><ul><li>"
-            + "</li><li>".join(error for error in email_info["errors"])
-            + "</li></ul>"
+            "<h2>Errors</h2><ul><li>" + "</li><li>".join(errors) + "</li></ul>"
         )
 
     if email_info["completed"]:
@@ -290,18 +299,18 @@ def build_admin_email(email_info: AdminEmailInfo) -> tuple[str, str]:
             )
             + "</li></ul>"
         )
-    if email_info["failed"]:
+    if failed:
         email_text += (
             "Failed to message:\n"
             + "\n".join(
-                [f"- {item[0].fullName} ({item[1]})" for item in email_info["failed"]]
+                [f"- {client.fullName} ({reason})" for client, reason in failed]
             )
             + "\n\n"
         )
         email_html += (
             "<h2>Failed to message</h2><ul><li>"
             + "</li><li>".join(
-                f"{item[0].fullName} ({item[1]})" for item in email_info["failed"]
+                f"{client.fullName} ({reason})" for client, reason in failed
             )
             + "</li></ul>"
         )
