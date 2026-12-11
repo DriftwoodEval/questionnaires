@@ -87,7 +87,7 @@ def filter_inactive_and_not_pending(
         for client in clients.values()
         if client.status is True
         and any(
-            q.get("status") in (*PENDING_STATUSES, "IGNORING", "RESPONDED")
+            q.get("status") in (*PENDING_STATUSES, "SPANISH", "IGNORING", "RESPONDED")
             for q in client.questionnaires
             if isinstance(q, dict) and _in_current_session(client, q)
         )
