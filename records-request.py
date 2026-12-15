@@ -185,10 +185,10 @@ def download_consent_forms(
             # Assigned but not yet completed: retry on a later run like any
             # other unsigned document, instead of surfacing a hard failure.
             raise Exception("docs not signed")
+        # Stored as the failure reason and shown as a badge, so keep it short.
+        # Older charter-school clients are not assigned these forms automatically.
         raise RecordsRequestError(
-            "Client is marked charter school but has no Charter School Release "
-            "of Information consent forms. Assign them in TherapyAppointment "
-            "(older charter-school clients are not assigned automatically)."
+            "Charter school release forms not assigned in TherapyAppointment"
         )
     receiving_link = CHARTER_RECEIVING if use_charter_forms else STANDARD_RECEIVING
     sending_link = CHARTER_SENDING if use_charter_forms else STANDARD_SENDING
