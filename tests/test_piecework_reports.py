@@ -3,7 +3,7 @@
 No business logic below is mocked.
 """
 
-from datetime import datetime
+from datetime import date, datetime
 
 import pandas as pd
 import pytest
@@ -216,3 +216,94 @@ class TestPrepareDetailData:
         )
         clients_in_order = [row["CLIENT"] for row in details["Dr. A"]]
         assert clients_in_order == ["Earlier", "Later"]
+
+
+class TestHistoryPeople:
+    def test_merges_sources_case_insensitively(self, piecework_module, config_factory):
+        config = config_factory(
+            piecework=PieceworkConfig(
+                costs={},
+                name_map={"ZW": "Zed Writer"},
+                payroll_emails={"dr. a": "a@example.com"},
+            )
+        )
+        people = piecework_module.history_people(
+            EVALUATORS, config, ["Kimai Only", "zed  writer"]
+        )
+        assert people == ["Dr. A", "Dr. B", "Kimai Only", "Zed Writer"]
+
+
+class TestBuildPieceHistory:
+    def test_groups_appointments_and_reports_by_person(self, piecework_module):
+        appointments = [
+            make_appointment(
+                evaluator_npi=111,
+                da_eval="DA",
+                client_name="Client A",
+                # 15:00 UTC is 10:00 in New York in January.
+                start_time=datetime(2024, 1, 2, 15, 0),
+            ),
+            make_appointment(evaluator_npi=111, cancelled=True),
+        ]
+        reports = [
+            {
+                "clientId": 1,
+                "clientName": "Client B",
+                "trackedDate": date(2024, 1, 1),
+                "writerEmail": "A@example.com",
+            },
+            {
+                "clientId": 2,
+                "clientName": "Client C",
+                "trackedDate": date(2024, 1, 3),
+                "writerEmail": None,
+            },
+        ]
+        history = piecework_module.build_piece_history(
+            appointments,
+            EVALUATORS,
+            reports,
+            {"Dr. A": "a@example.com"},
+            "America/New_York",
+        )
+        assert history == {
+            "dr. a": [
+                {
+                    "DATE": "2024-01-01",
+                    "TIME": "",
+                    "CLIENT": "Client B",
+                    "TYPE": "REPORT",
+                },
+                {
+                    "DATE": "2024-01-02",
+                    "TIME": "10:00 AM",
+                    "CLIENT": "Client A",
+                    "TYPE": "DA",
+                },
+            ]
+        }
+
+
+class TestSummarizeHistory:
+    def test_counts_and_hours_by_month_with_total(self, piecework_module):
+        pieces = [
+            {"DATE": "2024-01-02", "TIME": "", "CLIENT": "A", "TYPE": "DA"},
+            {"DATE": "2024-01-20", "TIME": "", "CLIENT": "B", "TYPE": "DA"},
+            {"DATE": "2024-03-01", "TIME": "", "CLIENT": "C", "TYPE": "REPORT"},
+        ]
+        kimai = pd.DataFrame(
+            [
+                {"Date": "2024-02-05", "Hours": 1.5},
+                {"Date": "2024-02-06", "Hours": 2.25},
+            ]
+        )
+        summary = piecework_module.summarize_history(pieces, kimai)
+        assert summary.to_dict("records") == [
+            {"MONTH": "2024-01", "DA": 2, "REPORT": 0, "KIMAI HOURS": 0.0},
+            {"MONTH": "2024-02", "DA": 0, "REPORT": 0, "KIMAI HOURS": 3.75},
+            {"MONTH": "2024-03", "DA": 0, "REPORT": 1, "KIMAI HOURS": 0.0},
+            {"MONTH": "TOTAL", "DA": 2, "REPORT": 1, "KIMAI HOURS": 3.75},
+        ]
+
+    def test_empty_history_is_empty(self, piecework_module):
+        assert piecework_module.summarize_history([], pd.DataFrame()).empty

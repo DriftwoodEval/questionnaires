@@ -40,15 +40,22 @@ def _fetch_lookup(
 
 
 def _fetch_timesheets(
-    session: requests.Session, base: str, start_date: date, end_date: date
+    session: requests.Session,
+    base: str,
+    start_date: date | None,
+    end_date: date | None,
 ) -> list[dict] | None:
-    params = {
-        "begin": f"{start_date.isoformat()}T00:00:00",
-        "end": f"{end_date.isoformat()}T23:59:59",
+    """Fetch every timesheet entry in the range. A missing start or end date
+    leaves that side of the range open."""
+    params: dict[str, str | int] = {
         # Without this Kimai only returns the token owner's own entries.
         "user": "all",
         "size": PAGE_SIZE,
     }
+    if start_date:
+        params["begin"] = f"{start_date.isoformat()}T00:00:00"
+    if end_date:
+        params["end"] = f"{end_date.isoformat()}T23:59:59"
 
     records: list[dict] = []
     page = 1
@@ -112,13 +119,16 @@ def _to_rows(records: list[dict], lookups: dict[str, dict]) -> list[dict]:
     return rows
 
 
-def export_timesheets(
-    kimai: KimaiService, start_date: date, end_date: date, output_dir: Path
-) -> Path | None:
-    """Fetch every Kimai timesheet entry in the date range, resolve the user,
-    activity and customer names, and write them to an Excel file.
+def fetch_timesheet_rows(
+    kimai: KimaiService,
+    start_date: date | None = None,
+    end_date: date | None = None,
+) -> pd.DataFrame | None:
+    """Fetch every Kimai timesheet entry in the date range (all history when
+    no dates are given) and resolve the user, activity and customer names.
 
-    Returns the file path, or None if the fetch failed or there were no entries.
+    Returns the rows sorted by user and time, an empty DataFrame when there are
+    no entries, or None if the fetch failed.
     """
     session = _session(kimai)
     base = kimai.url.rstrip("/")
@@ -127,8 +137,7 @@ def export_timesheets(
     if records is None:
         return None
     if not records:
-        logger.info("No Kimai timesheet entries found for the selected range")
-        return None
+        return pd.DataFrame()
 
     users = _fetch_lookup(session, base, "users", ["alias", "username"])
     activities = _fetch_lookup(session, base, "activities", ["name"])
@@ -153,8 +162,22 @@ def export_timesheets(
             "project_customers": project_customers,
         },
     )
-    df = pd.DataFrame(rows).sort_values(["User", "Date", "Start"])
-    summary = _hours_by_person(df)
+    return pd.DataFrame(rows).sort_values(["User", "Date", "Start"])
+
+
+def export_timesheets(
+    kimai: KimaiService, start_date: date, end_date: date, output_dir: Path
+) -> Path | None:
+    """Write every Kimai timesheet entry in the date range to an Excel file.
+
+    Returns the file path, or None if the fetch failed or there were no entries.
+    """
+    df = fetch_timesheet_rows(kimai, start_date, end_date)
+    if df is None:
+        return None
+    if df.empty:
+        logger.info("No Kimai timesheet entries found for the selected range")
+        return None
 
     output_dir.mkdir(parents=True, exist_ok=True)
     filename = (
@@ -162,7 +185,7 @@ def export_timesheets(
         / f"kimai_{start_date.strftime('%y-%m-%d')}_{end_date.strftime('%y-%m-%d')}.xlsx"
     )
     with pd.ExcelWriter(filename, engine="openpyxl") as writer:
-        summary.to_excel(writer, index=False, sheet_name="Hours by Person")
+        _hours_by_person(df).to_excel(writer, index=False, sheet_name="Hours by Person")
         df.to_excel(writer, index=False, sheet_name="Timesheets")
     logger.success(f"Wrote Kimai export: {filename} ({len(df)} entries)")
     return filename

@@ -670,6 +670,52 @@ def get_appointments(
         return None
 
 
+def get_appointment_history(
+    config: Config, evaluator_npis: list[int]
+) -> list[Appointment]:
+    """Fetch every non-billing-only appointment on record for the given
+    evaluators, with client names, oldest first."""
+    if not evaluator_npis:
+        return []
+    placeholders = ", ".join(["%s"] * len(evaluator_npis))
+    connection = get_db(config)
+    with connection, connection.cursor() as cursor:
+        sql = f"""
+            SELECT
+                a.*,
+                c.fullName as clientName
+            FROM
+                emr_appointment a
+            LEFT JOIN emr_client c ON a.clientId = c.id
+            WHERE
+                a.evaluatorNpi IN ({placeholders})
+                AND a.billingOnly = 0
+            ORDER BY a.startTime ASC
+        """
+        cursor.execute(sql, tuple(evaluator_npis))
+        return [Appointment(**row) for row in cursor.fetchall()]
+
+
+def get_report_history(config: Config) -> list[dict]:
+    """Fetch every piecework report tracking entry with its client name.
+
+    Each row has clientId, clientName, trackedDate (the payroll run that paid
+    the report) and writerEmail, which is empty for entries tracked before
+    writers were recorded.
+    """
+    connection = get_db(config)
+    with connection, connection.cursor() as cursor:
+        cursor.execute(
+            """
+            SELECT t.clientId, c.fullName AS clientName, t.trackedDate, t.writerEmail
+            FROM emr_piecework_report_tracking t
+            LEFT JOIN emr_client c ON t.clientId = c.id
+            ORDER BY t.trackedDate ASC
+            """
+        )
+        return list(cursor.fetchall())
+
+
 def insert_basic_client(
     config: Config,
     client_id: str,

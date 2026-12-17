@@ -11,21 +11,23 @@ import pandas as pd
 import typer
 from driftwood_common.constants import BUSINESS_TIMEZONE
 from driftwood_common.log_format import json_log_format
-from driftwood_common.timezone import now_business
+from driftwood_common.timezone import now_business, utc_to_business
 from loguru import logger
 from openpyxl.styles import Alignment, Font
 
 from utils.custom_types import Appointment, Config, Services
 from utils.database import (
     get_all_evaluators_info,
+    get_appointment_history,
     get_appointments,
+    get_report_history,
     get_self_report_writers,
     load_tracked_reports,
     save_new_tracked_reports,
     update_tracking_writers,
 )
 from utils.google import get_punch_list, upload_file_to_drive
-from utils.kimai import export_timesheets
+from utils.kimai import export_timesheets, fetch_timesheet_rows
 from utils.misc import add_run_log_sink, load_config
 from utils.piecework import extract_writer_initials
 from utils.task_tracker import track_task
@@ -702,6 +704,234 @@ def export_kimai_timesheets(
         upload_file_to_drive(export_path, config.payroll_folder_id)
 
 
+def _name_key(name: str) -> str:
+    """Normalize a person's name so the same person matches across the
+    evaluator list, the piecework config and Kimai."""
+    return " ".join(name.split()).casefold()
+
+
+def history_people(
+    evaluators: dict[int, dict], config: Config, kimai_users: list[str]
+) -> list[str]:
+    """Every person with a name in any work source: evaluators, report
+    writers in the piecework config, and Kimai users. Sorted, one entry per
+    person."""
+    names = [
+        str(info["providerName"])
+        for info in evaluators.values()
+        if info.get("providerName")
+    ]
+    names += list(config.piecework.payroll_emails)
+    names += list(config.piecework.name_map.values())
+    names += kimai_users
+
+    people: dict[str, str] = {}
+    for name in names:
+        if name.strip():
+            people.setdefault(_name_key(name), name.strip())
+    return sorted(people.values(), key=_name_key)
+
+
+def build_piece_history(
+    appointments: list[Appointment],
+    evaluators: dict[int, dict],
+    reports: list[dict],
+    payroll_emails: dict[str, str],
+    business_timezone: str,
+) -> dict[str, list[dict[str, Any]]]:
+    """Group every appointment and tracked report by the normalized name of
+    the person who did it.
+
+    Appointment dates are in business time. Report dates are the payroll run
+    that paid the report. Reports with no recorded writer are left out.
+    """
+    history: dict[str, list[dict[str, Any]]] = defaultdict(list)
+
+    for appointment in appointments:
+        if appointment.get("cancelled"):
+            continue
+        if not appointment.get("evaluatorNpi") or not appointment.get("daEval"):
+            continue
+        evaluator_name, app_type = _worker_and_type(appointment, evaluators)
+        start = utc_to_business(appointment["startTime"], business_timezone)
+        history[_name_key(evaluator_name)].append(
+            {
+                "DATE": start.strftime("%Y-%m-%d"),
+                "TIME": start.strftime("%I:%M %p"),
+                "CLIENT": appointment.get("clientName") or "N/A",
+                "TYPE": app_type,
+            }
+        )
+
+    writers_by_email = {
+        str(email).casefold(): name for name, email in payroll_emails.items()
+    }
+    unattributed = 0
+    for report in reports:
+        email = report.get("writerEmail")
+        writer = writers_by_email.get(str(email).casefold()) if email else None
+        if not writer:
+            unattributed += 1
+            continue
+        history[_name_key(writer)].append(
+            {
+                "DATE": str(report["trackedDate"]),
+                "TIME": "",
+                "CLIENT": report.get("clientName") or "N/A",
+                "TYPE": "REPORT",
+            }
+        )
+    if unattributed:
+        logger.warning(
+            f"{unattributed} tracked report(s) have no writer that matches a "
+            "payroll email, so they are not in any history export"
+        )
+
+    for rows in history.values():
+        rows.sort(key=lambda row: (row["DATE"], row["TIME"]))
+    return dict(history)
+
+
+def summarize_history(
+    pieces: list[dict[str, Any]], kimai: pd.DataFrame
+) -> pd.DataFrame:
+    """One row per month with the count of each piece type and the Kimai
+    hours logged, followed by a TOTAL row."""
+    columns = []
+    if pieces:
+        df_pieces = pd.DataFrame(pieces)
+        columns.append(
+            pd.crosstab(df_pieces["DATE"].str[:7], df_pieces["TYPE"]).rename_axis(
+                index=None, columns=None
+            )
+        )
+    if not kimai.empty:
+        columns.append(
+            kimai.groupby(kimai["Date"].str[:7])["Hours"]
+            .sum()
+            .rename("KIMAI HOURS")
+            .rename_axis(None)
+        )
+    if not columns:
+        return pd.DataFrame()
+
+    summary = pd.concat(columns, axis=1).fillna(0).sort_index()
+    count_columns = [col for col in summary.columns if col != "KIMAI HOURS"]
+    summary[count_columns] = summary[count_columns].astype(int)
+    summary.loc["TOTAL"] = summary.sum()
+    if "KIMAI HOURS" in summary.columns:
+        summary["KIMAI HOURS"] = summary["KIMAI HOURS"].round(2)
+    return summary.rename_axis("MONTH").reset_index()
+
+
+def write_history_file(
+    person: str,
+    pieces: list[dict[str, Any]],
+    kimai: pd.DataFrame,
+    output_folder: Path,
+) -> Path:
+    """Write one person's full work history to an Excel file: a monthly
+    summary, every appointment and report, and their Kimai timesheets."""
+    output_folder.mkdir(parents=True, exist_ok=True)
+    safe_name = re.sub(r'[\\/:*?"<>|]', "", person).strip()
+    today = now_business(BUSINESS_TIMEZONE).strftime("%y-%m-%d")
+    filename = output_folder / f"{safe_name}_history_{today}.xlsx"
+
+    with pd.ExcelWriter(filename, engine="openpyxl") as writer:
+        summarize_history(pieces, kimai).to_excel(
+            writer, sheet_name="Summary", index=False
+        )
+        _autofit_columns(writer.sheets["Summary"])
+        if pieces:
+            pd.DataFrame(pieces).to_excel(
+                writer, sheet_name="Appointments & Reports", index=False
+            )
+            _autofit_columns(writer.sheets["Appointments & Reports"])
+        if not kimai.empty:
+            kimai.drop(columns=["User"]).to_excel(
+                writer, sheet_name="Kimai", index=False
+            )
+            _autofit_columns(writer.sheets["Kimai"])
+    return filename
+
+
+def fetch_kimai_history(services: Services) -> pd.DataFrame:
+    """All Kimai timesheet entries ever logged, or an empty DataFrame when
+    Kimai isn't configured or can't be reached."""
+    kimai = services.kimai
+    if not (kimai and kimai.url and kimai.token):
+        logger.info("No Kimai configuration found, history will not include Kimai")
+        return pd.DataFrame()
+    try:
+        rows = fetch_timesheet_rows(kimai)
+    except Exception:
+        logger.exception("Kimai history fetch failed")
+        rows = None
+    if rows is None:
+        logger.error("Could not fetch Kimai timesheets, history will not include Kimai")
+        return pd.DataFrame()
+    return rows
+
+
+def export_work_history(services: Services, config: Config) -> None:
+    """Prompt for one or more people and write each one's full work history
+    (appointments, paid reports and Kimai timesheets) to piecework_output/history/."""
+    evaluators = get_all_evaluators_info(config)
+    kimai = fetch_kimai_history(services)
+    kimai_users = sorted(kimai["User"].unique()) if not kimai.empty else []
+
+    people = history_people(evaluators, config, kimai_users)
+    if not people:
+        logger.error("No people found to export history for")
+        return
+
+    answers = inquirer.prompt(
+        [
+            inquirer.Checkbox(
+                "people",
+                message="Select the people to export work history for (space to select, enter to confirm)",
+                choices=people,
+            )
+        ]
+    )
+    if not answers or not answers["people"]:
+        logger.info("No one selected. Exiting.")
+        return
+    selected: list[str] = answers["people"]
+    selected_keys = {_name_key(name) for name in selected}
+
+    npis = [
+        npi
+        for npi, info in evaluators.items()
+        if info.get("providerName")
+        and _name_key(str(info["providerName"])) in selected_keys
+    ]
+    pieces_by_person = build_piece_history(
+        get_appointment_history(config, npis),
+        evaluators,
+        get_report_history(config),
+        dict(config.piecework.payroll_emails),
+        config.business_timezone,
+    )
+    kimai_keys = kimai["User"].map(_name_key) if not kimai.empty else None
+
+    output_folder = Path("piecework_output") / "history"
+    for person in selected:
+        key = _name_key(person)
+        pieces = pieces_by_person.get(key, [])
+        person_kimai = (
+            kimai[kimai_keys == key] if kimai_keys is not None else pd.DataFrame()
+        )
+        if not pieces and person_kimai.empty:
+            logger.warning(f"No work history found for {person}")
+            continue
+        filename = write_history_file(person, pieces, person_kimai, output_folder)
+        logger.success(
+            f"Wrote history for {person}: {len(pieces)} appointment(s) and "
+            f"report(s), {len(person_kimai)} Kimai entries -> {filename}"
+        )
+
+
 @app.command()
 def main(
     dev: bool = typer.Option(
@@ -720,6 +950,16 @@ def main(
             "real sheet."
         ),
     ),
+    history: bool = typer.Option(
+        False,
+        "--history",
+        help=(
+            "Instead of the weekly payroll run, export the full work history "
+            "(appointments, paid reports and Kimai timesheets) for one or more "
+            "people you pick. Writes to piecework_output/history/ and changes "
+            "nothing in the database or on Drive."
+        ),
+    ),
 ):
     """Main function to run piecework."""
     dev_mode = dev
@@ -728,6 +968,11 @@ def main(
     ]
 
     services, config = load_config()
+
+    if history:
+        export_work_history(services, config)
+        return
+
     date_range = get_date_range()
 
     if not date_range:
