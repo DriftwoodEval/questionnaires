@@ -4,7 +4,7 @@ from types import SimpleNamespace
 import pytest
 from driftwood_common.quo_client import QuoClient
 
-from utils.quo import Quo
+from utils.quo import Quo, phones_with_checked_field
 
 USERS = {
     "Andrew Smith": SimpleNamespace(id="US_ANDREW"),
@@ -75,3 +75,23 @@ class TestHistoryCache:
         quo.send_text("hi", "+15551234567")
         quo.get_sent_texts(self.PHONE, since=date(2026, 1, 3))
         assert len(fetches) == 2
+
+
+class TestPhonesWithCheckedField:
+    @staticmethod
+    def contact(phone, name, value):
+        return {
+            "defaultFields": {"phoneNumbers": [{"name": "m", "value": phone}]},
+            "customFields": [{"name": name, "type": "boolean", "value": value}],
+        }
+
+    def test_returns_only_numbers_whose_box_is_checked(self):
+        contacts = [
+            self.contact("(555) 123-4567", "Don't Send Referral", True),
+            self.contact("+15559876543", "Don't Send Referral", False),
+            self.contact("+15550001111", "Don't Send Referral", None),
+            self.contact("+15552223333", "Other Box", True),
+        ]
+        assert phones_with_checked_field(contacts, "Don't Send Referral") == {
+            "+15551234567"
+        }

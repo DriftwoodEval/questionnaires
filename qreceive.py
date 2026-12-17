@@ -73,7 +73,7 @@ from utils.questionnaires import (
     filter_inactive_and_not_pending,
     get_most_recent_not_done,
 )
-from utils.quo import Quo
+from utils.quo import Quo, phone_key
 from utils.selenium import (
     initialize_selenium,
 )
@@ -1267,6 +1267,9 @@ def main(
                 logger.info(
                     f"Found {len(new_clients)} new client(s) to send referral message"
                 )
+                no_referral_phones = (
+                    quo.get_no_referral_phones() if new_clients else set()
+                )
                 for client in new_clients:
                     if out_of_credits(email_info):
                         break
@@ -1278,6 +1281,15 @@ def main(
                         email_info["failed"].append(
                             (client, "New referral: no phone number")
                         )
+                        continue
+                    if phone_key(client.phoneNumber) in no_referral_phones:
+                        # "Don't Send Referral" is checked on the Quo contact.
+                        # Log the client so they are not picked up again tomorrow.
+                        logger.info(
+                            f"{client.fullName} is marked Don't Send Referral in Quo, not texting"
+                        )
+                        if send_referral_texts:
+                            log_referral_msg_not_sent(config, client.id)
                         continue
                     if client.phoneNumber in recent_referral_phones:
                         # A sibling or parent's other child already got the
