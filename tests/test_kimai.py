@@ -6,7 +6,7 @@ import pytest
 import requests
 
 from utils.custom_types import KimaiService
-from utils.kimai import export_timesheets
+from utils.kimai import export_timesheets, fetch_timesheet_rows
 
 KIMAI = KimaiService(url="https://kimai.example.com/", token="secret")
 
@@ -121,3 +121,19 @@ def test_export_tolerates_lookup_failures(tmp_path, routes):
     df = pd.read_excel(result, sheet_name="Timesheets")
     assert "Project" not in df.columns
     assert df.iloc[0]["User"] == "Jane Doe"
+
+
+def test_fetch_rows_without_dates_requests_all_history(routes):
+    session = _session_for(routes)
+    with patch("utils.kimai._session", return_value=session):
+        df = fetch_timesheet_rows(KIMAI)
+
+    assert df is not None
+    assert df.iloc[0]["User"] == "Jane Doe"
+    timesheet_params = next(
+        call.kwargs["params"]
+        for call in session.get.call_args_list
+        if call.args[0].endswith("/api/timesheets")
+    )
+    assert "begin" not in timesheet_params
+    assert "end" not in timesheet_params
