@@ -1,6 +1,7 @@
 import re
 from collections.abc import Sequence
 from datetime import datetime, timedelta
+from urllib.parse import urlparse
 
 from driftwood_common.quo import fill_placeholders
 from driftwood_common.timezone import now_business
@@ -11,20 +12,43 @@ from utils.custom_types import (
     Config,
     Questionnaire,
 )
-from utils.questionnaires import PENDING_STATUSES
+from utils.questionnaires import COMPLETION_TEXTS, PENDING_STATUSES
 
 PORTAL_LINK = "https://portal.therapyappointment.com"
+
+
+def _success_screen_text(link: str) -> str | None:
+    host = urlparse(link).netloc
+    for domain, texts in COMPLETION_TEXTS.items():
+        if host == domain or host.endswith(f".{domain}"):
+            return texts[0]
+    return None
+
+
+def format_ta_subject(count: int) -> str:
+    """Formats the subject of the TA message."""
+    if count == 1:
+        return "Here is 1 questionnaire - please be sure to answer every question"
+    return f"Here are {count} questionnaires - please be sure to answer every question"
 
 
 def format_ta_message(questionnaires: list[dict]) -> str:
     """Formats the message to be sent in TA."""
     logger.debug("Formatting TA message")
-    message = ""
+    if not questionnaires:
+        return ""
+    message = (
+        "Please keep going until you reach the success screen listed next "
+        "to each link.\n\n"
+    )
     for q_id, questionnaire in enumerate(questionnaires, start=1):
         notes = ""
         if "Self" in questionnaire["type"]:
             notes = " - For client being tested"
         message += f"{q_id}) {questionnaire['link']}{notes}\n"
+        success = _success_screen_text(questionnaire["link"])
+        if success:
+            message += f'   Success screen says: "{success}"\n'
     logger.success("Formatted TA message")
     return message
 

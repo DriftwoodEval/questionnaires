@@ -189,6 +189,15 @@ _FORM_ROWS_XPATH = "//tbody[@id='online-forms-rows']/tr"
 _FORM_NAME_XPATH = "//div[contains(@class, 'doc-name')]"
 
 
+def _form_named_xpath(name: str) -> str:
+    """XPath for the name cell of a Docs & Forms row named `name`.
+
+    Matches the name's own text, not the whole cell, since a category chip
+    ("Clinical") can sit beside the name inside the same cell.
+    """
+    return f"{_FORM_NAME_XPATH}[.//text()[normalize-space(.)='{name}']]"
+
+
 def form_link_xpath(link_text: str) -> str:
     """XPath for the clickable link of a completed Docs & Forms row named `link_text`."""
     return f"{_FORM_NAME_XPATH}//a[normalize-space(.)='{link_text}']"
@@ -203,8 +212,19 @@ def _row_text(row: WebElement, xpath: str) -> str:
 
 
 def _row_form_name(row: WebElement) -> str:
-    """Form name of a Docs & Forms row, whether it's a link or plain text."""
-    return _row_text(row, f".{_FORM_NAME_XPATH}")
+    """Form name of a Docs & Forms row, whether it's a link or plain text.
+
+    The name cell can also hold a category chip ("Clinical"), which is
+    removed so only the name is left.
+    """
+    try:
+        cell = row.find_element(By.XPATH, f".{_FORM_NAME_XPATH}")
+    except NoSuchElementException:
+        return ""
+    name = cell.text
+    for chip in cell.find_elements(By.XPATH, ".//span[contains(@class, 'docs-chip')]"):
+        name = name.replace(chip.text, "")
+    return name.strip()
 
 
 def _row_status(row: WebElement) -> str:
@@ -348,7 +368,7 @@ def find_form_link_for_session(
     """
     rows = driver.find_elements(
         By.XPATH,
-        f"{_FORM_ROWS_XPATH}[.{_FORM_NAME_XPATH}[normalize-space(.)='{link_text}']]",
+        f"{_FORM_ROWS_XPATH}[.{_form_named_xpath(link_text)}]",
     )
     if not rows:
         raise NoSuchElementException(f"No form found with link text: {link_text}")
@@ -426,11 +446,7 @@ def form_row_present(driver: WebDriver, form_name: str) -> bool:
     link, so this matches either. Assumes the Docs & Forms list is the current
     view.
     """
-    return bool(
-        driver.find_elements(
-            By.XPATH, f"{_FORM_NAME_XPATH}[normalize-space(.)='{form_name}']"
-        )
-    )
+    return bool(driver.find_elements(By.XPATH, _form_named_xpath(form_name)))
 
 
 def assign_online_forms(driver: WebDriver, form_names: list[str]) -> None:
@@ -478,7 +494,7 @@ def send_message_ta(
     driver: WebDriver,
     client_url: str,
     message: str,
-    subject: str = "Please complete the link(s) below. Thank you.",
+    subject: str = "Please complete the questionnaire(s) below. Thank you.",
 ) -> None:
     """Sends a message in TherapyAppointment to the client.
 
@@ -486,7 +502,7 @@ def send_message_ta(
         driver (WebDriver): The Selenium WebDriver instance used for browser automation.
         client_url (str): The URL of the client's profile page in TherapyAppointment.
         message (str): The message to be sent to the client, formatted as a string with newlines.
-        subject (str, optional): The subject of the message. Defaults to "Please complete the link(s) below. Thank you."
+        subject (str, optional): The subject of the message. Defaults to "Please complete the questionnaire(s) below. Thank you."
     """
     logger.info("Navigating to client URL")
     driver.get(client_url)

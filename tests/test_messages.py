@@ -5,6 +5,7 @@ import pytest
 from utils.messages import (
     DEFAULT_REMINDER_TEMPLATES,
     format_ta_message,
+    format_ta_subject,
     render_reminder_message,
 )
 
@@ -16,18 +17,40 @@ DEFAULT_SETTINGS = {
 
 
 class TestFormatTaMessage:
-    def test_formats_links_with_index(self):
+    def test_intro_and_links_with_success_screen(self):
         questionnaires = [
-            {"type": "ASRS", "link": "https://a.example.com"},
-            {"type": "BASC", "link": "https://b.example.com"},
+            {"type": "ASRS", "link": "https://assessments.mhs.com/a"},
+            {"type": "BASC", "link": "https://qglobal.pearsonassessments.com/b"},
         ]
         message = format_ta_message(questionnaires)
-        assert message == ("1) https://a.example.com\n2) https://b.example.com\n")
+        assert (
+            '1) https://assessments.mhs.com/a\n   Success screen says: "Thank you for completing"\n'
+            in message
+        )
+        assert (
+            '2) https://qglobal.pearsonassessments.com/b\n   Success screen says: "Test Completed!"\n'
+            in message
+        )
+
+    @pytest.mark.parametrize(
+        ("count", "subject"),
+        [
+            (1, "Here is 1 questionnaire - please be sure to answer every question"),
+            (3, "Here are 3 questionnaires - please be sure to answer every question"),
+        ],
+    )
+    def test_subject(self, count, subject):
+        assert format_ta_subject(count) == subject
+
+    def test_unknown_host_has_no_success_line(self):
+        message = format_ta_message([{"type": "ASRS", "link": "https://a.example.com"}])
+        assert "1) https://a.example.com\n" in message
+        assert "Success screen" not in message
 
     def test_marks_self_report_questionnaires(self):
         questionnaires = [{"type": "ASRS Self", "link": "https://a.example.com"}]
         message = format_ta_message(questionnaires)
-        assert message == "1) https://a.example.com - For client being tested\n"
+        assert "1) https://a.example.com - For client being tested\n" in message
 
     def test_empty_list_is_empty_string(self):
         assert format_ta_message([]) == ""

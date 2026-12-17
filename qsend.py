@@ -29,7 +29,7 @@ from utils.database import (
     update_questionnaire_in_db,
 )
 from utils.google import batch_update_punch_list, get_punch_list
-from utils.messages import format_ta_message
+from utils.messages import format_ta_message, format_ta_subject
 from utils.misc import (
     add_failure as _add_failure,
 )
@@ -1211,7 +1211,12 @@ def main(
                         )
 
                     if client["Language"] != "Spanish":
-                        send_message_ta(driver, client_url, message)
+                        send_message_ta(
+                            driver,
+                            client_url,
+                            message,
+                            subject=format_ta_subject(len(questionnaires)),
+                        )
                         sent_count += 1
                         bar.mark_sent()
                 if not send and questionnaires:

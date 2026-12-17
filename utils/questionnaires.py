@@ -138,6 +138,27 @@ def save_screenshot_deduped(
     save_screenshot_to_path(driver, screenshots_dir / filename)
 
 
+# Text on each platform's success screen, by link host. The first entry is the English
+# text, which qsend also quotes to clients in the TA message.
+COMPLETION_TEXTS = {
+    "mhs.com": [
+        "Thank you for completing",
+        "Gracias por contestar",
+        "This link has already been used",
+        "We have received your answers",
+        "Hemos recibido sus respuestas",
+    ],
+    "pearsonassessments.com": [
+        "Test Completed!",
+        "¡Prueba completada!",
+    ],
+    "wpspublish.com": [
+        "This assessment is not available at this time",
+        "Esta evaluación no está disponible en este momento",
+    ],
+}
+
+
 def check_q_done(driver: WebDriver, q_link: str, q_type: str) -> bool:
     """Checks questionnaire completion status and captures evidence."""
     url_patterns = {
@@ -148,27 +169,9 @@ def check_q_done(driver: WebDriver, q_link: str, q_type: str) -> bool:
         "DP-4": ["respondent.wpspublish.com", "hub-respondent.wpspublish.com"],
     }
 
-    raw_completion_texts = {
-        "mhs.com": [
-            "Thank you for completing",
-            "Gracias por contestar",
-            "This link has already been used",
-            "We have received your answers",
-            "Hemos recibido sus respuestas",
-        ],
-        "pearsonassessments.com": [
-            "Test Completed!",
-            "¡Prueba completada!",
-        ],
-        "wpspublish.com": [
-            "This assessment is not available at this time",
-            "Esta evaluación no está disponible en este momento",
-        ],
-    }
-
     completion_xpaths = {
         host: " | ".join(f"//*[contains(text(), '{text}')]" for text in texts)
-        for host, texts in raw_completion_texts.items()
+        for host, texts in COMPLETION_TEXTS.items()
     }
 
     wait = WebDriverWait(driver, 15)
