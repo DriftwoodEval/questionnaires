@@ -6,6 +6,7 @@ import pytest
 
 from qreceive import (
     _deserialize_email_info,
+    _drop_stale_clients,
     _merge_email_infos,
     _serialize_email_info,
     build_failure_message,
@@ -97,6 +98,61 @@ class TestBuildFailureMessage:
         else:
             assert message is not None
             assert expected_substring in message
+
+
+class TestDropStaleIgnoring:
+    @pytest.mark.parametrize(
+        ("current_status", "kept"),
+        [
+            ("RESPONDED", True),
+            ("IGNORING", True),
+            ("PENDING", False),  # moved back to pending after being queued
+            (None, False),  # inactive, so absent from the current active clients
+        ],
+    )
+    def test_uses_current_status(
+        self, client_factory, questionnaire_factory, current_status, kept
+    ):
+        queued = client_factory(
+            client_id=1,
+            questionnaires=[questionnaire_factory(status="RESPONDED")],
+        )
+        current = {}
+        if current_status:
+            current[1] = client_factory(
+                client_id=1,
+                questionnaires=[questionnaire_factory(status=current_status)],
+            )
+        info: AdminEmailInfo = {**make_empty_email_info(), "ignoring": [queued]}
+        _drop_stale_clients(info, current, [])
+        assert (info["ignoring"] == [queued]) is kept
+
+    @pytest.mark.parametrize("key", ["call", "failed"])
+    def test_call_and_failed_drop_inactive_only(self, client_factory, key):
+        active = client_factory(client_id=1)
+        inactive = client_factory(client_id=2)
+        entries = {
+            "call": [active, inactive],
+            "failed": [(active, "No phone number"), (inactive, "No phone number")],
+        }
+        info = cast(AdminEmailInfo, {**make_empty_email_info(), key: entries[key]})
+        _drop_stale_clients(info, {1: active}, [])
+        assert info[key] == entries[key][:1]
+
+    @pytest.mark.parametrize(
+        ("unresolved", "kept"),
+        [([1], True), ([], False)],  # resolved failure drops off
+    )
+    def test_db_failure_must_still_be_unresolved(
+        self, client_factory, unresolved, kept
+    ):
+        failed = make_failed_client(1)
+        info: AdminEmailInfo = {
+            **make_empty_email_info(),
+            "failed": [(failed, "portal not opened")],
+        }
+        _drop_stale_clients(info, {1: client_factory(client_id=1)}, unresolved)
+        assert bool(info["failed"]) is kept
 
 
 class TestMergeEmailInfos:

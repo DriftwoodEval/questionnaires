@@ -1,6 +1,6 @@
 import json
 import sys
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -173,6 +173,35 @@ def _deserialize_email_info(data: dict) -> AdminEmailInfo:
         ],
         "errors": data["errors"],
     }
+
+
+def _drop_stale_clients(
+    info: AdminEmailInfo,
+    current: Mapping[int, ClientWithQuestionnaires],
+    unresolved_failures: Collection[int],
+) -> None:
+    """Remove clients from the email lists who no longer belong there.
+
+    Queued runs hold a snapshot from when they ran. By send time a client may have
+    gone inactive, been moved back to PENDING, or had a failure resolved, so check
+    the current DB state. `current` only contains active clients. "ignoring" also
+    needs a current IGNORING/RESPONDED status, and "call" only drops inactive
+    clients. A "failed" entry backed by a DB failure (FailedClientFromDB) must still
+    have an unresolved failure; other entries (no phone number, undelivered text)
+    only drop inactive clients.
+    """
+    info["ignoring"] = [
+        c
+        for c in info["ignoring"]
+        if c.id in current and check_if_ignoring(current[c.id])
+    ]
+    info["call"] = [c for c in info["call"] if c.id in current]
+    info["failed"] = [
+        (c, reason)
+        for c, reason in info["failed"]
+        if c.id in current
+        and (not isinstance(c, FailedClientFromDB) or c.id in unresolved_failures)
+    ]
 
 
 def _merge_email_infos(infos: list[AdminEmailInfo]) -> AdminEmailInfo:
@@ -1366,6 +1395,24 @@ def main(
                 merged_info = (
                     _merge_email_infos(all_infos) if earlier_runs else email_info
                 )
+                if (
+                    merged_info["ignoring"]
+                    or merged_info["call"]
+                    or merged_info["failed"]
+                ):
+                    try:
+                        current_clients, current_failures = get_previous_clients(
+                            config, failed=True
+                        )
+                        _drop_stale_clients(
+                            merged_info,
+                            validate_questionnaires(current_clients),
+                            current_failures.keys(),
+                        )
+                    except Exception:
+                        logger.exception(
+                            "Could not refresh client statuses; emailing queued list as is"
+                        )
                 admin_email_text, admin_email_html = build_admin_email(merged_info)
                 if admin_email_text != "":
                     if not dry_run:
