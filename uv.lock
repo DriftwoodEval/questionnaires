@@ -477,7 +477,7 @@ wheels = [
 [[package]]
 name = "driftwood-common"
 version = "0.1.0"
-source = { git = "https://github.com/DriftwoodEval/winnonah?subdirectory=python%2Fcommon#d7f14dd974474eba596f3c6cf17f620d679bb5a0" }
+source = { git = "https://github.com/DriftwoodEval/winnonah?subdirectory=python%2Fcommon#614b8a2465cfe7f3df18451ab365158347d20580" }
 dependencies = [
     { name = "google-api-python-client" },
     { name = "google-auth-httplib2" },

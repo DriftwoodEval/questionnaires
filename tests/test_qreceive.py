@@ -16,8 +16,27 @@ from qreceive import (
     send_failure_reminders,
     sent_reminder_recently,
     should_send_reminder,
+    texts_to_send,
 )
 from utils.custom_types import AdminEmailInfo, FailedClientFromDB, Questionnaire
+
+
+@pytest.mark.parametrize(
+    ("now", "force_send", "dry_run", "expected"),
+    [
+        (datetime(2026, 12, 24, 13), False, False, (True, False)),
+        (datetime(2026, 12, 24, 10), False, False, (False, True)),
+        (datetime(2026, 12, 24, 9), False, False, (False, False)),
+        (datetime(2026, 12, 24, 9), True, False, (True, True)),
+        (datetime(2026, 12, 24, 13), True, True, (False, False)),
+        (datetime(2026, 12, 25, 13), False, False, (False, False)),
+        (datetime(2026, 12, 25, 13), True, False, (False, False)),
+        (datetime(2026, 11, 26, 10), False, False, (False, False)),
+        (datetime(2027, 3, 28, 13), False, False, (False, False)),
+    ],
+)
+def test_texts_to_send(now, force_send, dry_run, expected):
+    assert texts_to_send(now, force_send=force_send, dry_run=dry_run) == expected
 
 
 def make_empty_email_info() -> AdminEmailInfo:

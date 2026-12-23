@@ -7,6 +7,7 @@ from pathlib import Path
 
 import typer
 from dateutil.relativedelta import relativedelta
+from driftwood_common.holidays import no_text_holiday
 from driftwood_common.log_format import json_log_format
 from driftwood_common.quo import InvalidPhoneNumberError
 from driftwood_common.quo_client import NotEnoughCreditsError
@@ -749,6 +750,26 @@ def send_failure_reminders(
         set_log_client(None)
 
 
+def is_reminder_hour(now: datetime) -> bool:
+    return now.hour == 13
+
+
+def is_referral_hour(now: datetime) -> bool:
+    return now.weekday() in (0, 1, 2, 3) and now.hour == 10
+
+
+def texts_to_send(
+    now: datetime, *, force_send: bool, dry_run: bool
+) -> tuple[bool, bool]:
+    """Whether a run at business-local `now` sends (reminders, referral texts).
+
+    Nothing is sent on a no-text holiday, even with force_send.
+    """
+    if dry_run or no_text_holiday(now):
+        return False, False
+    return is_reminder_hour(now) or force_send, is_referral_hour(now) or force_send
+
+
 @app.command()
 def main(
     dry_run: bool = typer.Option(
@@ -812,14 +833,20 @@ def main(
     # notifying anyone.
     now = now_business(config.business_timezone)
     start_hour = now.hour
-    is_send_time = start_hour == 13
-    is_referral_send_time = now.weekday() in (0, 1, 2, 3) and start_hour == 10
-    send_texts = (is_send_time or force_send) and not dry_run
-    send_referral_texts = (is_referral_send_time or force_send) and not dry_run
+    is_send_time = is_reminder_hour(now)
+    is_referral_send_time = is_referral_hour(now)
+    holiday = no_text_holiday(now)
+    send_texts, send_referral_texts = texts_to_send(
+        now, force_send=force_send, dry_run=dry_run
+    )
 
     if dry_run:
         logger.warning(
             "DRY RUN - no texts, punch list updates, or reminder DB writes will occur."
+        )
+    if holiday:
+        logger.warning(
+            f"No texts are sent on {holiday}, even with --force-send. They go out on the next send day."
         )
     if not is_send_time and not force_send and not dry_run:
         logger.info(
@@ -829,7 +856,7 @@ def main(
         logger.info(
             "Not a Monday-Thursday 10am run; referral messages will not be sent. Use --force-send to override."
         )
-    if force_send:
+    if force_send and not holiday:
         logger.warning("--force-send active: sending texts regardless of time.")
     if skip_failures:
         logger.warning("SKIP FAILURES - failure checks and reminders will be skipped.")
