@@ -846,7 +846,7 @@ def main(
         )
     if holiday:
         logger.warning(
-            f"No texts are sent on {holiday}, even with --force-send. They go out on the next send day."
+            f"Automated texts are not sent on {holiday}, even with --force-send. They go out on the next send day."
         )
     if not is_send_time and not force_send and not dry_run:
         logger.info(
