@@ -3,6 +3,7 @@ from typing import cast
 from unittest.mock import MagicMock
 
 import pytest
+from driftwood_common.timezone import now_business
 
 from qreceive import (
     _deserialize_email_info,
@@ -256,7 +257,7 @@ class TestMarkQuestionnairesReminded:
         ]
         mark_questionnaires_reminded(client)
         assert client.questionnaires[0]["reminded"] == 2
-        assert client.questionnaires[0]["lastReminded"] == date.today()
+        assert client.questionnaires[0]["lastReminded"] == now_business().date()
         assert client.questionnaires[1]["reminded"] == 1
         assert client.questionnaires[1]["lastReminded"] is None
 
