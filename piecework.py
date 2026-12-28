@@ -22,6 +22,7 @@ from utils.database import (
     get_appointments,
     get_report_history,
     get_self_report_writers,
+    get_unpaid_archived_reports,
     load_tracked_reports,
     save_new_tracked_reports,
     update_tracking_writers,
@@ -122,6 +123,13 @@ def get_report_clients(
             if answers["action"] == "reload":
                 logger.info("Reloading punch list...")
                 continue
+
+        # Rows removed from the punch list before "AJP Review Done" was marked
+        # never show up below, so they would silently go unpaid.
+        if unpaid_removed := get_unpaid_archived_reports(config):
+            logger.warning(
+                f"Removed from the punch list before AJP Review Done was marked, so they will NOT be paid: {', '.join(unpaid_removed)}. Pay them by hand."
+            )
 
         report_done = punch_list[
             (punch_list["Billed?"] == "TRUE")

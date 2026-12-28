@@ -1353,6 +1353,35 @@ def get_most_recent_daeval_appointment_dates(config: Config) -> dict[int, date]:
     return _get_most_recent_appointment_dates(config, ("DAEVAL",))
 
 
+def get_unpaid_archived_reports(config: Config, days: int = 90) -> list[str]:
+    """Names of clients whose report left the punch list (was archived) within
+    `days` days while billed, "AJP Review Done" unmarked, and never paid by a
+    piecework run. Piecework only reads the punch list, so these are invisible to it."""
+    db_connection = get_db(config)
+    try:
+        with db_connection, db_connection.cursor() as cursor:
+            cursor.execute(
+                """
+                SELECT c.fullName, r.clientId
+                FROM emr_report r
+                JOIN emr_client c ON c.id = r.clientId
+                LEFT JOIN emr_piecework_report_tracking t ON t.clientId = r.clientId
+                WHERE r.archivedAt >= NOW() - INTERVAL %s DAY
+                  AND r.billed = 1
+                  AND r.firstReviewDone = 0
+                  AND t.clientId IS NULL
+                ORDER BY r.archivedAt
+                """,
+                (days,),
+            )
+            return [
+                f"{row['fullName']} ({row['clientId']})" for row in cursor.fetchall()
+            ]
+    except Exception:
+        logger.exception("Failed to look up unpaid archived reports")
+    return []
+
+
 def get_self_report_writers(config: Config, client_ids: list[int]) -> dict[int, str]:
     """Map each client id to the providerName of the evaluator on their most recent
     non-billing-only 96136 appointment among evaluators with writesOwnReports=True.

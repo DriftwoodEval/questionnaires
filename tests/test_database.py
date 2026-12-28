@@ -8,6 +8,7 @@ from utils.custom_types import ClientWithQuestionnaires, Config, FailedClientFro
 from utils.database import (
     get_most_recent_failure,
     get_self_report_writers,
+    get_unpaid_archived_reports,
     update_failure_in_db,
     update_questionnaires_in_db,
     update_tracking_writers,
@@ -355,6 +356,24 @@ class TestGetSelfReportWriters:
         monkeypatch.setattr("utils.database.get_db", get_db)
         assert get_self_report_writers(cast("Config", None), []) == {}
         get_db.assert_not_called()
+
+
+class TestGetUnpaidArchivedReports:
+    def test_formats_names_and_filters_in_sql(self, monkeypatch):
+        cursor = MagicMock()
+        cursor.fetchall.return_value = [{"fullName": "Jane Doe", "clientId": 7}]
+        conn = MagicMock()
+        conn.cursor.return_value.__enter__.return_value = cursor
+        conn.cursor.return_value.__exit__.return_value = False
+        conn.__enter__.return_value = conn
+        conn.__exit__.return_value = False
+        monkeypatch.setattr("utils.database.get_db", lambda _config: conn)
+
+        assert get_unpaid_archived_reports(cast("Config", None)) == ["Jane Doe (7)"]
+        sql, params = cursor.execute.call_args[0]
+        assert "r.firstReviewDone = 0" in sql
+        assert "t.clientId IS NULL" in sql
+        assert params == (90,)
 
 
 class TestUpdateTrackingWriters:
