@@ -35,6 +35,7 @@ from utils.database import (
     get_reminder_overrides,
     get_reminder_settings,
     get_reminder_templates,
+    get_saved_response_texts,
     get_sent_referral_client_ids,
     has_requested_records_date,
     log_charter_school_forms_texted,
@@ -1130,7 +1131,15 @@ def main(
                                 replies = quo.get_replies_to_last_text(
                                     client.phoneNumber, since=last_text_date
                                 )
-                                if replies:
+                                # A saved reply was already seen; staff may have
+                                # reset the client to Pending, so don't flip again.
+                                if replies and replies[0] in get_saved_response_texts(
+                                    config, client.id
+                                ):
+                                    logger.info(
+                                        f"{client.fullName}'s reply was already seen by staff; sending final reminder"
+                                    )
+                                elif replies:
                                     logger.info(
                                         f"{client.fullName} has replied since our last reminder; skipping final reminder, setting questionnaires to RESPONDED"
                                     )

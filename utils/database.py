@@ -931,6 +931,19 @@ def save_response_text(config: Config, client_id: int, reply: str):
         db_connection.commit()
 
 
+def get_saved_response_texts(config: Config, client_id: int) -> set[str]:
+    """Replies we already stored for the client. Staff resetting a questionnaire
+    to Pending keeps the text, so it marks a reply staff have already seen."""
+    db_connection = get_db(config)
+    with db_connection, db_connection.cursor() as cursor:
+        cursor.execute(
+            "SELECT DISTINCT responseText FROM `emr_questionnaire` "
+            "WHERE clientId=%s AND responseText IS NOT NULL",
+            (client_id,),
+        )
+        return {row["responseText"] for row in cursor.fetchall()}
+
+
 def add_failure_to_db(
     config: Config,
     client_id: int,
