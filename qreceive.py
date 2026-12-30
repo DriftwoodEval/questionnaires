@@ -1,5 +1,6 @@
 import json
 import sys
+import traceback
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta
@@ -1432,7 +1433,13 @@ def main(
                     )
 
         except Exception as e:
-            error_message = f"An unhandled exception occurred during the run: {e}"
+            # str(e) is empty for message-less exceptions (bare TimeoutError, assert),
+            # so always include the type and the raising location.
+            tb = traceback.extract_tb(e.__traceback__)[-1]
+            error_message = (
+                f"An unhandled exception occurred during the run: "
+                f"{type(e).__name__}: {e} (at {tb.filename.split('/')[-1]}:{tb.lineno} in {tb.name})"
+            )
             logger.exception("Unhandled exception occurred during the run")
             email_info["errors"].append(error_message)
             raise
