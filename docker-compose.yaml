@@ -10,3 +10,7 @@ services:
       - ./put:/app/put
       - ./logs:/app/logs
     restart: unless-stopped
+    labels:
+      # Needs WATCHTOWER_LIFECYCLE_HOOKS=true on the host's Watchtower, which is
+      # set in winnonah's docker-compose.yaml.
+      - com.centurylinklabs.watchtower.lifecycle.pre-update=/app/can-update-qreceive.sh

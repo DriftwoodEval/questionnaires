@@ -24,6 +24,12 @@ class LocalSettings(BaseModel):
 
     api_url: str = Field(description="The full URL for fetching the remote config.")
     api_secret: str = Field(description="API secret for authentication")
+    slack_bot_token: str = Field(
+        default="", description="Slack bot token for alerts that can't go by email."
+    )
+    slack_channel_id: str = Field(
+        default="", description="Slack channel the alerts are posted to."
+    )
     config_overrides: LocalConfigOverrides = Field(default_factory=LocalConfigOverrides)
 
 

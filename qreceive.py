@@ -80,6 +80,7 @@ from utils.quo import Quo, phone_key
 from utils.selenium import (
     initialize_selenium,
 )
+from utils.slack import send_slack_alert
 from utils.task_tracker import track_task
 
 logger.remove()
@@ -1501,6 +1502,11 @@ def main(
                         if sent is None:
                             logger.error(
                                 "Admin email failed to send; keeping queued content for retry"
+                            )
+                            # The email alert below uses the same Google login
+                            # that may have just failed.
+                            send_slack_alert(
+                                f"qreceive admin email ({subject}) failed to send. It is queued for the next 1pm run. Check Run Logs for the cause."
                             )
                             recent_logs = "".join(_captured_logs[-40:]).strip()
                             alert_to = config.tech_email or ",".join(
