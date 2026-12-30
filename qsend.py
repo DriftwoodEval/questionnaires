@@ -1226,15 +1226,22 @@ def main(
 
             except Exception as e:
                 logger.error(f"Error for {client['Client Name']}: {e}")
-                add_failure(
-                    config=config,
-                    client_id=client["Client ID"],
-                    error=f"Unhandled error for {client['Client Name']}",
-                    failed_date=today,
-                    full_name=client["Client Name"],
-                    asd_adhd=client["For"],
-                    daeval=client["daeval"],
-                )
+                try:
+                    add_failure(
+                        config=config,
+                        client_id=client["Client ID"],
+                        error=f"Unhandled error for {client['Client Name']}",
+                        failed_date=today,
+                        full_name=client["Client Name"],
+                        asd_adhd=client["For"],
+                        daeval=client["daeval"],
+                    )
+                except Exception:
+                    # Whatever broke this client may also break recording it;
+                    # the remaining clients should still be sent.
+                    logger.exception(
+                        f"Failed to record the failure for {client['Client Name']}"
+                    )
         set_log_client(None)
 
         logger.info(f"Finished loop for {len(clients)} clients")
