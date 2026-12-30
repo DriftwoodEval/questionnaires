@@ -1,4 +1,5 @@
 import contextlib
+from datetime import date, datetime
 from time import sleep
 
 import pandas as pd
@@ -513,10 +514,12 @@ def check_mhs_completed(
     services: Services,
     client_id: int,
     q_type: str,
+    sent: date | None = None,
 ) -> bool:
     """Fallback check: searches MHS Completed Assessments page for a client's finished questionnaire.
 
-    Returns True if a matching completed assessment row is found.
+    Returns True if a matching row was completed on or after `sent`
+    (any matching row if `sent` is None).
     """
     mhs_hf_id = f"C{str(client_id).zfill(9)}"
     mhs_type_prefix = _MHS_DISPLAY_PREFIX.get(q_type, q_type)
@@ -542,16 +545,38 @@ def check_mhs_completed(
         search_box.send_keys(mhs_hf_id)
         sleep(1.5)
 
-        find_element(
-            driver,
-            By.XPATH,
+        # Wait for at least one match, then check every matching row's date.
+        row_xpath = (
             f"//tr[@data-uid and @role='row']"
             f"[td[@role='gridcell'][contains(normalize-space(text()), '{mhs_hf_id}')]]"
-            f"[td[@role='gridcell'][contains(normalize-space(text()), '{mhs_type_prefix}')]]",
-            timeout=5,
+            f"[td[@role='gridcell'][contains(normalize-space(text()), '{mhs_type_prefix}')]]"
         )
-        logger.info(f"Found '{q_type}' in completed assessments on MHS for {mhs_hf_id}")
-        return True
+        find_element(driver, By.XPATH, row_xpath, timeout=5)
+
+        if sent is None:
+            logger.info(
+                f"Found '{q_type}' in completed assessments on MHS for {mhs_hf_id}"
+            )
+            return True
+
+        for row in driver.find_elements(By.XPATH, row_xpath):
+            # The completed date is the 4th cell, e.g. " 2025 May 31".
+            date_text = row.find_elements(By.XPATH, "./td")[3].text.strip()
+            try:
+                completed = datetime.strptime(date_text, "%Y %b %d").date()
+            except ValueError:
+                logger.warning(f"Unparseable MHS completed date '{date_text}'")
+                continue
+            # A completion before the questionnaire was sent is an older one.
+            if completed >= sent:
+                logger.info(
+                    f"Found '{q_type}' completed {completed} on MHS for {mhs_hf_id}"
+                )
+                return True
+            logger.info(
+                f"Ignoring '{q_type}' on MHS for {mhs_hf_id}: completed {completed}, sent {sent}"
+            )
+        return False
 
     except (NoSuchElementException, TimeoutException):
         logger.info(

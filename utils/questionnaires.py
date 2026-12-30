@@ -325,6 +325,7 @@ def check_questionnaires(
                                 services,
                                 client.id,
                                 questionnaire["questionnaireType"],
+                                questionnaire["sent"],
                             )
                             if is_done:
                                 filename = generate_screenshot_filename(
