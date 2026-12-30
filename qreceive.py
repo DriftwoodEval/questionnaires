@@ -396,6 +396,25 @@ def report_deliveries(
     set_log_client(None)
 
 
+def sync_punch_list(
+    config: Config,
+    updates: list[tuple[str, str, str]],
+    email_info: AdminEmailInfo,
+) -> None:
+    """Write the battery columns to the punch list, reporting a failure without raising.
+
+    The columns are worked out again from the DB on every run, so a failed sync
+    only leaves the sheet out of date until the next one.
+    """
+    try:
+        batch_update_punch_list(config, updates)
+    except Exception as e:
+        logger.exception("Failed to sync the punch list, the next run will retry")
+        email_info["errors"].append(
+            f"Failed to sync the punch list, the next run will retry: {type(e).__name__}: {e}"
+        )
+
+
 def battery_updates(
     clients: Iterable[ClientWithQuestionnaires],
     rules: list[dict],
@@ -1425,7 +1444,7 @@ def main(
             )
 
             if not dry_run:
-                batch_update_punch_list(config, sync_updates)
+                sync_punch_list(config, sync_updates, email_info)
             else:
                 for client_id_str, col, val in sync_updates:
                     logger.info(

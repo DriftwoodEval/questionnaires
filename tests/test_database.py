@@ -2,10 +2,14 @@ from datetime import date
 from typing import cast
 from unittest.mock import MagicMock
 
+import pymysql
 import pytest
+from pymysql.constants import CR, ER
 
 from utils.custom_types import ClientWithQuestionnaires, Config, FailedClientFromDB
 from utils.database import (
+    DB_CONNECT_ATTEMPTS,
+    get_db,
     get_most_recent_failure,
     get_self_report_writers,
     get_unpaid_archived_reports,
@@ -421,3 +425,41 @@ class TestUpdateTrackingWriters:
         monkeypatch.setattr("utils.database.get_db", get_db)
         update_tracking_writers(cast("Config", None), {})
         get_db.assert_not_called()
+
+
+class TestGetDb:
+    @pytest.fixture
+    def connect(self, monkeypatch):
+        connect = MagicMock()
+        monkeypatch.setattr("utils.database.pymysql.connect", connect)
+        monkeypatch.setattr("utils.database.time.sleep", lambda _s: None)
+        return connect
+
+    @pytest.fixture
+    def config(self):
+        return cast(
+            Config, MagicMock(database_url="mysql://user:pass@db.example:3306/test")
+        )
+
+    @pytest.mark.parametrize(
+        "code", [CR.CR_CONN_HOST_ERROR, CR.CR_SERVER_LOST, ER.CON_COUNT_ERROR]
+    )
+    def test_retries_until_connected(self, connect, config, code):
+        conn = MagicMock()
+        connect.side_effect = [pymysql.err.OperationalError(code, "blip"), conn]
+        assert get_db(config) is conn
+
+    @pytest.mark.parametrize(
+        ("code", "expected_attempts"),
+        [
+            (CR.CR_CONN_HOST_ERROR, DB_CONNECT_ATTEMPTS),
+            (ER.ACCESS_DENIED_ERROR, 1),
+        ],
+    )
+    def test_raises_when_it_cannot_connect(
+        self, connect, config, code, expected_attempts
+    ):
+        connect.side_effect = pymysql.err.OperationalError(code, "no")
+        with pytest.raises(pymysql.err.OperationalError):
+            get_db(config)
+        assert connect.call_count == expected_attempts

@@ -1,5 +1,6 @@
 import hashlib
 import json
+import time
 from collections import defaultdict
 from collections.abc import Collection
 from datetime import date, datetime
@@ -10,7 +11,7 @@ import pymysql.cursors
 from dateutil.relativedelta import relativedelta
 from driftwood_common.timezone import business_date_to_utc, now_business
 from loguru import logger
-from pymysql.constants import CLIENT
+from pymysql.constants import CLIENT, CR, ER
 
 from utils.constants import SCHOOL_RECORDS_ADULT_AGE, TEST_NAMES_LOWER
 from utils.custom_types import (
@@ -82,8 +83,35 @@ def _diff_fields(before: dict, after: dict) -> dict:
     }
 
 
+DB_CONNECT_ATTEMPTS = 3
+# Connection failures that usually clear up by themselves. Anything else, such as
+# a rejected password, is raised right away.
+TRANSIENT_CONNECT_ERRORS = {
+    CR.CR_CONN_HOST_ERROR,
+    CR.CR_SERVER_GONE_ERROR,
+    CR.CR_SERVER_LOST,
+    ER.CON_COUNT_ERROR,
+}
+
+
 def get_db(config: Config):
-    """Connect to the database and return a connection object."""
+    """Connect to the database, retrying a few times if it can't be reached."""
+    for attempt in range(1, DB_CONNECT_ATTEMPTS):
+        try:
+            return _connect(config)
+        except pymysql.err.OperationalError as e:
+            if e.args[0] not in TRANSIENT_CONNECT_ERRORS:
+                raise
+            wait = 2 ** (attempt - 1)
+            logger.warning(
+                f"Database connection attempt {attempt} of {DB_CONNECT_ATTEMPTS} failed, retrying in {wait}s: {e}"
+            )
+            time.sleep(wait)
+    return _connect(config)
+
+
+def _connect(config: Config):
+    """Open one database connection."""
     db_url = urlparse(config.database_url)
     return pymysql.connect(
         host=db_url.hostname,

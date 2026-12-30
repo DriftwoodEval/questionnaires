@@ -17,6 +17,7 @@ from qreceive import (
     send_failure_reminders,
     sent_reminder_recently,
     should_send_reminder,
+    sync_punch_list,
     texts_to_send,
 )
 from utils.custom_types import AdminEmailInfo, FailedClientFromDB, Questionnaire
@@ -583,3 +584,29 @@ class TestReportDeliveries:
             "solo",
         ]
         assert [c.id for c, _ in email_info["failed"]] == [1, 2]
+
+
+class TestSyncPunchList:
+    @pytest.mark.parametrize(
+        ("sheet_error", "expected_errors"),
+        [
+            (None, []),
+            (
+                TimeoutError("sheets down"),
+                [
+                    "Failed to sync the punch list, the next run will retry: TimeoutError: sheets down"
+                ],
+            ),
+        ],
+    )
+    def test_reports_a_failed_sync(
+        self, monkeypatch, config_factory, sheet_error, expected_errors
+    ):
+        update = MagicMock(side_effect=sheet_error)
+        monkeypatch.setattr("qreceive.batch_update_punch_list", update)
+        email_info = make_empty_email_info()
+        config = config_factory()
+        updates = [("1", "DA Qs Sent", "TRUE")]
+        sync_punch_list(config, updates, email_info)
+        update.assert_called_once_with(config, updates)
+        assert email_info["errors"] == expected_errors
