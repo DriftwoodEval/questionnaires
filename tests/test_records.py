@@ -1,7 +1,12 @@
 import pytest
 
 from utils.custom_types import RecordsContact
-from utils.records import normalize_district, resolve_school_contact
+from utils.records import (
+    RecordsRequestError,
+    classify_failure,
+    normalize_district,
+    resolve_school_contact,
+)
 
 
 class TestNormalizeDistrict:
@@ -37,3 +42,20 @@ class TestResolveSchoolContact:
         name, contact = resolve_school_contact(query, contacts)
         assert name == expected_name
         assert contact is contacts.get(expected_name)
+
+
+class TestClassifyFailure:
+    @pytest.mark.parametrize(
+        ("error", "expected"),
+        [
+            (Exception("portal not opened"), ("portal not opened", False)),
+            (Exception("docs not signed"), ("docs not signed", False)),
+            (
+                RecordsRequestError("District does not match the DB"),
+                ("District does not match the DB", True),
+            ),
+            (Exception("driver crashed"), ("Unhandled error for Jane Doe", True)),
+        ],
+    )
+    def test_classify_failure(self, error, expected):
+        assert classify_failure(error, "Jane Doe") == expected
